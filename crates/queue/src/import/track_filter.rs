@@ -44,22 +44,23 @@ async fn outcome(job: &Job, file: &Volume, mode: Mode) -> Outcome {
             return Outcome::NoPatch { reason };
         }
     };
+    // The hiding patch is wanted only above the threshold; at or below it, it is refused
+    // for its few subtitle tracks and the trim follows anyway.
     if mode == Mode::Hide
         && let Ok(mkv) = &read
+        && subtitles(mkv) > SUBTITLE_THRESHOLD
     {
         match infinidysk_core::track_filter::work_out(Ok(mkv.clone()), Mode::Hide) {
             Ok(patch) => {
                 patched(name, &patch);
                 return Outcome::Patch(patch);
             }
-            // More subtitle tracks than the threshold: the hiding patch was wanted.
-            Err(no) if subtitles(mkv) > SUBTITLE_THRESHOLD => tracing::warn!(
+            Err(no) => tracing::warn!(
                 target: "infinidysk_queue::import",
                 file = %name,
                 reason = %no,
                 "track filter: many subtitle tracks, but none can be hidden"
             ),
-            Err(_) => {}
         }
     }
     let result = infinidysk_core::track_filter::work_out(read, Mode::Trim);

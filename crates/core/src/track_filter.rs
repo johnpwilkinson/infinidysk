@@ -103,9 +103,11 @@ pub enum NoPatch {
     FewSubtitles { subtitles: usize },
     #[error("every subtitle track is kept")]
     NothingHidden,
-    #[error("two TrackEntries share track number {track}, so its blocks cannot be told apart")]
+    #[error(
+        "two TrackEntries share track number {track}, so its blocks and cue points cannot be told apart"
+    )]
     DuplicateTrackNumber { track: u64 },
-    #[error("the file has no Cues, so the blocks of hidden tracks cannot be found")]
+    #[error("the file has no Cues")]
     NoCues,
     #[error("track {track} has no NUMBER_OF_FRAMES tag, so its blocks cannot be counted")]
     NoFrameCount { track: u64 },
@@ -131,7 +133,9 @@ const fn corrupt(offset: u64, reason: &'static str) -> NoPatch {
 ///
 /// [`Mode::Trim`] patches any file whose Cues name a subtitle track (a track whose kind is
 /// [`TrackKind::Subtitle`]), with no threshold and no language rule. It refuses a file
-/// with no Cues or two `TrackEntries` that share a track number.
+/// with no Cues, with two `TrackEntries` that share a track number, or whose Cues name no
+/// subtitle track ([`NoPatch::NoSubtitleCues`]). It also refuses Cues whose rewrite would
+/// leave a 1-byte gap ([`NoPatch::CuesGap`]).
 ///
 /// [`Mode::Hide`]'s rule: only a file with more than [`SUBTITLE_THRESHOLD`] subtitle tracks
 /// is patched. It keeps the first English non-forced subtitle track and every English

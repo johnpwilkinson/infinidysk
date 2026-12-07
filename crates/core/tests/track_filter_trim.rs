@@ -15,7 +15,9 @@ const TRACKS: u32 = 0x1654_AE6B;
 const TRACK_NUMBER: u32 = 0xD7;
 const CUES: u32 = 0x1C53_BB6B;
 const CUE_TRACK_POSITIONS: u32 = 0xB7;
+const CUE_POINT: u32 = 0xBB;
 const CUE_TRACK: u32 = 0xF7;
+const CUE_RELATIVE_POSITION: u32 = 0xF0;
 const VOID: u8 = 0xEC;
 
 /// Reads the whole file in one call, as a caller holding all of it does.
@@ -112,10 +114,29 @@ fn check(file: &GeneratedMkv, patch: &Patch) -> Vec<u8> {
             .any(|q| subtitles.contains(&q.track)),
         "no subtitle cue to trim"
     );
-    let reread_points: Vec<_> = reread
-        .cues
-        .unwrap()
-        .points
+    let reread_points = reread.cues.unwrap().points;
+
+    // Every point with no subtitle position keeps its bytes (matched by order among the
+    // points left after the trim).
+    let left = original_points
+        .iter()
+        .filter(|p| p.positions.iter().any(|q| !subtitles.contains(&q.track)));
+    let mut unchanged = 0;
+    for (before, after) in left.zip(&reread_points) {
+        if before
+            .positions
+            .iter()
+            .all(|q| !subtitles.contains(&q.track))
+        {
+            let before = range(&(before.range.start..before.range.end));
+            let after = range(&(after.range.start..after.range.end));
+            assert_eq!(patched[after], file.data[before]);
+            unchanged += 1;
+        }
+    }
+    assert!(unchanged > 0, "no cue point without a subtitle position");
+
+    let reread_points: Vec<_> = reread_points
         .into_iter()
         .map(|p| (p.time, p.positions))
         .collect();
@@ -123,22 +144,84 @@ fn check(file: &GeneratedMkv, patch: &Patch) -> Vec<u8> {
     patched
 }
 
+/// Retags one video keyframe's `CueTrackPositions` in `file` so it names the audio track
+/// (2) and points at its Cluster's first audio block: the first keyframe whose
+/// `CueRelativePosition` is long enough to hold that block's. Every length stays the same.
+/// The generator never cues audio.
+fn cue_one_audio_block(file: &mut GeneratedMkv) {
+    let cues = find(&top(file), CUES);
+    let video: Vec<_> = children(&file.data, cues.2, cues.3)
+        .into_iter()
+        .filter(|c| c.0 == CUE_POINT)
+        .flat_map(|point| children(&file.data, point.2, point.3))
+        .filter(|c| c.0 == CUE_TRACK_POSITIONS)
+        .map(|positions| children(&file.data, positions.2, positions.3))
+        .filter(|fields| {
+            let track = find(fields, CUE_TRACK);
+            uint(&file.data[track.2..track.3]) == 1
+        })
+        .collect();
+    // One video keyframe cued per Cluster, in Cluster order.
+    let keyframes: Vec<_> = file
+        .blocks
+        .iter()
+        .filter(|b| b.track == 1 && b.cued)
+        .collect();
+    assert_eq!(video.len(), keyframes.len());
+    let audio = |cluster_at| {
+        file.blocks
+            .iter()
+            .find(|b| b.track == 2 && b.cluster_at == cluster_at)
+            .unwrap()
+            .relative
+    };
+    let fits = |fields: &[(u32, usize, usize, usize)], relative: u64| {
+        let field = find(fields, CUE_RELATIVE_POSITION);
+        relative < 1 << (8 * (field.3 - field.2))
+    };
+    let (fields, relative) = video
+        .iter()
+        .zip(&keyframes)
+        .map(|(fields, keyframe)| (fields, audio(keyframe.cluster_at)))
+        .find(|(fields, relative)| fits(fields, *relative))
+        .expect("a keyframe whose CueRelativePosition can hold the first audio block's");
+    let track = find(fields, CUE_TRACK);
+    assert_eq!(track.3 - track.2, 1);
+    file.data[track.2] = 2;
+    let field = find(fields, CUE_RELATIVE_POSITION);
+    let len = field.3 - field.2;
+    file.data[field.2..field.3].copy_from_slice(&relative.to_be_bytes()[8 - len..]);
+}
+
 #[test]
 fn many_subtitles_keep_every_track_and_lose_their_cues() {
-    let file = MkvSpec::many_subtitles(15, 1025).generate();
+    let mut file = MkvSpec::many_subtitles(15, 1025).generate();
+    cue_one_audio_block(&mut file);
+    let original = read(&file.data).unwrap();
+    assert!(
+        original
+            .cues
+            .unwrap()
+            .points
+            .iter()
+            .flat_map(|p| &p.positions)
+            .any(|q| q.track == 2)
+    );
     let patch = patch(&file.data).unwrap();
     let patched = check(&file, &patch);
-    // Only the 6 video keyframes are left in the Cues.
-    let positions: Vec<_> = read(&patched)
+    // Exactly the video and audio positions are left: 5 video keyframes and 1 audio block.
+    let tracks: Vec<_> = read(&patched)
         .unwrap()
         .cues
         .unwrap()
         .points
         .into_iter()
         .flat_map(|p| p.positions)
+        .map(|q| q.track)
         .collect();
-    assert_eq!(positions.len(), 6);
-    assert!(positions.iter().all(|q| q.track == 1));
+    assert_eq!(tracks.iter().filter(|&&t| t == 1).count(), 5);
+    assert_eq!(tracks.iter().filter(|&&t| t == 2).count(), 1);
+    assert_eq!(tracks.len(), 6);
 }
 
 /// A generated file with a `CuePoint` that holds a subtitle and a video position: a

@@ -1,72 +1,102 @@
 //! The track-filter step of an import, run only with the `track-filter` experiment on: for
-//! each video output, reads the Matroska head, Tags and Cues and works out which subtitle
-//! tracks to hide. The outcome is stored with the file; serving it is not done here.
+//! each video output, reads the Matroska head, Tags and Cues and works out its patch. The
+//! patch is the trim by default (every track kept, the subtitle cue points removed). With
+//! the `track-filter-hide` experiment on as well, the patch that hides surplus subtitle
+//! tracks is preferred, and a file that has none gets the trim. The outcome is stored with
+//! the file; serving it is not done here.
 //!
 //! The step never fails the import. A file that could not be read (a provider failure, a
 //! missing article) is stored with that reason, like any other file with no patch.
 
 use std::sync::Arc;
 
-use infinidysk_core::mkv::{self, Mkv, Reader, Step};
-use infinidysk_core::track_filter::{Mode, NoPatch, Outcome};
+use infinidysk_core::mkv::{self, Mkv, Reader, Step, TrackKind};
+use infinidysk_core::track_filter::{Mode, Outcome, Patch, SUBTITLE_THRESHOLD};
 use infinidysk_core::{ByteRange, media};
 
 use super::articles::join_all;
 use super::{Error, Job, Output, Volume, failed};
 
-/// Each output's outcome by output index: `None` for a file that is not video.
-pub(super) async fn work_out(job: &Arc<Job>, outputs: &[Output]) -> Vec<Option<Outcome>> {
+/// Each output's outcome in `mode` by output index: `None` for a file that is not video.
+pub(super) async fn work_out(
+    job: &Arc<Job>,
+    outputs: &[Output],
+    mode: Mode,
+) -> Vec<Option<Outcome>> {
     join_all(outputs.iter().map(|o| {
         let job = Arc::clone(job);
         let video = o.path.last().and_then(|n| media::kind(n)) == Some(media::Kind::Video);
         let file = video.then(|| Volume::of(o.path.join("/"), &o.meta));
-        async move { Some(outcome(&job, &file?).await) }
+        async move { Some(outcome(&job, &file?, mode).await) }
     }))
     .await
 }
 
-/// The outcome of one video file, logged.
-async fn outcome(job: &Job, file: &Volume) -> Outcome {
+/// The outcome of one video file, logged. In [`Mode::Hide`] the hiding patch is tried
+/// first and the trim is the fallback; the file is read once either way.
+async fn outcome(job: &Job, file: &Volume, mode: Mode) -> Outcome {
     let name = &file.name;
     let read = match read(job, file).await {
         Ok(read) => read,
         Err(error) => {
             let reason = format!("the file could not be read: {error}");
-            tracing::debug!(
-                target: "infinidysk_queue::import",
-                file = %name,
-                reason = %reason,
-                "track filter: no subtitle tracks hidden"
-            );
+            no_patch(name, &reason);
             return Outcome::NoPatch { reason };
         }
     };
-    // A file read whole that is not left alone for its few subtitle tracks has more than
-    // the threshold: a patch was wanted.
-    let parsed = read.is_ok();
-    let result = infinidysk_core::track_filter::work_out(read, Mode::Hide);
+    if mode == Mode::Hide
+        && let Ok(mkv) = &read
+    {
+        match infinidysk_core::track_filter::work_out(Ok(mkv.clone()), Mode::Hide) {
+            Ok(patch) => {
+                patched(name, &patch);
+                return Outcome::Patch(patch);
+            }
+            // More subtitle tracks than the threshold: the hiding patch was wanted.
+            Err(no) if subtitles(mkv) > SUBTITLE_THRESHOLD => tracing::warn!(
+                target: "infinidysk_queue::import",
+                file = %name,
+                reason = %no,
+                "track filter: many subtitle tracks, but none can be hidden"
+            ),
+            Err(_) => {}
+        }
+    }
+    let result = infinidysk_core::track_filter::work_out(read, Mode::Trim);
     match &result {
-        Ok(patch) => tracing::debug!(
-            target: "infinidysk_queue::import",
-            file = %name,
-            hidden = patch.hidden.len(),
-            blocks = patch.blocks.len(),
-            "track filter: surplus subtitle tracks hidden"
-        ),
-        Err(no) if parsed && !matches!(no, NoPatch::FewSubtitles { .. }) => tracing::warn!(
-            target: "infinidysk_queue::import",
-            file = %name,
-            reason = %no,
-            "track filter: many subtitle tracks, but none can be hidden"
-        ),
-        Err(no) => tracing::debug!(
-            target: "infinidysk_queue::import",
-            file = %name,
-            reason = %no,
-            "track filter: no subtitle tracks hidden"
-        ),
+        Ok(patch) => patched(name, patch),
+        Err(no) => no_patch(name, &no.to_string()),
     }
     result.into()
+}
+
+/// How many subtitle tracks `mkv` has.
+fn subtitles(mkv: &Mkv) -> usize {
+    mkv.tracks
+        .iter()
+        .filter(|t| t.kind == TrackKind::Subtitle)
+        .count()
+}
+
+fn patched(name: &str, patch: &Patch) {
+    tracing::debug!(
+        target: "infinidysk_queue::import",
+        file = %name,
+        mode = ?patch.mode,
+        edits = patch.edits.len(),
+        hidden = patch.hidden.len(),
+        blocks = patch.blocks.len(),
+        "track filter: patch worked out"
+    );
+}
+
+fn no_patch(name: &str, reason: &str) {
+    tracing::debug!(
+        target: "infinidysk_queue::import",
+        file = %name,
+        reason = %reason,
+        "track filter: no patch"
+    );
 }
 
 /// What the Matroska reader makes of `file`. The outer error is a read that failed, which

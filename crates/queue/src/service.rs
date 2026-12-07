@@ -152,6 +152,7 @@ pub struct Queue {
     verifier: OnceLock<Arc<dyn Verifier>>,
     par2: AtomicBool,
     track_filter: AtomicBool,
+    track_filter_hide: AtomicBool,
     /// An inspection is running; one at a time.
     inspecting: AtomicBool,
 }
@@ -321,6 +322,7 @@ impl Queue {
             verifier: OnceLock::new(),
             par2: AtomicBool::new(false),
             track_filter: AtomicBool::new(false),
+            track_filter_hide: AtomicBool::new(false),
             inspecting: AtomicBool::new(false),
         }
     }
@@ -344,10 +346,28 @@ impl Queue {
         self.par2.store(true, Ordering::Release);
     }
 
-    /// Work out, at import, which subtitle tracks of each video file to hide, and store it
-    /// with the file (the `track-filter` experiment).
+    /// Work out, at import, how to remove the cue points of each video file's subtitle
+    /// tracks (the trim), and store it with the file (the `track-filter` experiment).
     pub fn enable_track_filter(&self) {
         self.track_filter.store(true, Ordering::Release);
+    }
+
+    /// Prefer the patch that hides surplus subtitle tracks, and fall back to the trim when
+    /// a file has none (the `track-filter-hide` experiment). No effect unless
+    /// [`Queue::enable_track_filter`] was called.
+    pub fn enable_track_filter_hiding(&self) {
+        self.track_filter_hide.store(true, Ordering::Release);
+    }
+
+    /// The track filter's mode at import: `None` while it is off.
+    fn track_filter_mode(&self) -> Option<track_filter::Mode> {
+        if !self.track_filter.load(Ordering::Acquire) {
+            None
+        } else if self.track_filter_hide.load(Ordering::Acquire) {
+            Some(track_filter::Mode::Hide)
+        } else {
+            Some(track_filter::Mode::Trim)
+        }
     }
 
     /// Counts an import at a 100 % sample as each file's first health check, run by
@@ -1025,7 +1045,7 @@ impl Queue {
                         .filter(|_| inner.is_none())
                         .map(|source| (source.nzb(), source.generation())),
                     source.is_some(),
-                    self.track_filter.load(Ordering::Acquire),
+                    self.track_filter_mode(),
                 ) => imported,
             };
             let raw = match imported {

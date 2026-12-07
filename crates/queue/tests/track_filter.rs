@@ -177,12 +177,22 @@ async fn queue_at(server: &LoopbackServer, path: &Path) -> Queue {
     Queue::new(db, Arc::new(client))
 }
 
-/// Imports `xml` as job `job` (its files take the job's name) with the track filter on or
-/// off.
-async fn import(server: &LoopbackServer, path: &Path, job: &str, xml: &[u8], on: bool) -> Queue {
+/// Imports `xml` as job `job` (its files take the job's name) with the track filter and
+/// its hiding switched on or off.
+async fn import(
+    server: &LoopbackServer,
+    path: &Path,
+    job: &str,
+    xml: &[u8],
+    track_filter: bool,
+    hide: bool,
+) -> Queue {
     let queue = queue_at(server, path).await;
-    if on {
+    if track_filter {
         queue.enable_track_filter();
+    }
+    if hide {
+        queue.enable_track_filter_hiding();
     }
     let file_name = format!("{job}.nzb");
     let submission = Submission {
@@ -249,7 +259,7 @@ fn remove_set(path: &Path) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn many_subtitles_get_a_patch_that_survives_a_restart_and_goes_with_its_file() {
+async fn the_trim_is_worked_out_by_default_survives_a_restart_and_goes_with_its_file() {
     logs();
     let mkv = MkvSpec::many_subtitles(34, 1025).generate();
     let clip = posted("c", "Clip.mkv", mkv.data.clone());
@@ -259,11 +269,14 @@ async fn many_subtitles_get_a_patch_that_survives_a_restart_and_goes_with_its_fi
         .unwrap();
     let path = temp_db();
     let job = "tf-patch";
-    let queue = import(&server, &path, job, &nzb(&[&clip, &srt]), true).await;
+    let queue = import(&server, &path, job, &nzb(&[&clip, &srt]), true, false).await;
     let db = queue.db().clone();
 
-    let expected = Outcome::from(work_out(read_whole(&mkv.data), Mode::Hide));
-    assert!(matches!(&expected, Outcome::Patch(p) if p.hidden.len() == 32));
+    let expected = Outcome::from(work_out(read_whole(&mkv.data), Mode::Trim));
+    assert!(
+        matches!(&expected, Outcome::Patch(p) if p.mode == Mode::Trim && p.hidden.is_empty()),
+        "{expected:?}"
+    );
     let video = file(&db, job, ".mkv").await;
     assert_eq!(stored(&db, &video).await.as_ref(), Some(&expected));
     let sidecar = file(&db, job, ".srt").await;
@@ -276,8 +289,9 @@ async fn many_subtitles_get_a_patch_that_survives_a_restart_and_goes_with_its_fi
     let lines = filter_lines(&video.name);
     assert_eq!(lines.len(), 1, "{lines:#?}");
     assert!(lines[0].contains(" DEBUG "), "{lines:#?}");
-    assert!(lines[0].contains("hidden=32"), "{lines:#?}");
-    assert!(lines[0].contains("blocks="), "{lines:#?}");
+    assert!(lines[0].contains("mode=Trim"), "{lines:#?}");
+    assert!(lines[0].contains("edits=1"), "{lines:#?}");
+    assert!(lines[0].contains("hidden=0"), "{lines:#?}");
     assert_eq!(filter_lines(&sidecar.name), Vec::<String>::new());
 
     // Restart: the outcome reads back from the file.
@@ -302,7 +316,113 @@ async fn many_subtitles_get_a_patch_that_survives_a_restart_and_goes_with_its_fi
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn many_subtitles_without_a_patch_warn_once_with_the_reason() {
+async fn with_hiding_on_many_subtitles_get_the_hiding_patch() {
+    logs();
+    let mkv = MkvSpec::many_subtitles(34, 1025).generate();
+    let clip = posted("c", "Clip.mkv", mkv.data.clone());
+    let server = LoopbackServer::start(clip.articles.clone()).await.unwrap();
+    let path = temp_db();
+    let job = "tf-hide";
+    let queue = import(&server, &path, job, &nzb(&[&clip]), true, true).await;
+    let db = queue.db();
+
+    let expected = Outcome::from(work_out(read_whole(&mkv.data), Mode::Hide));
+    assert!(
+        matches!(&expected, Outcome::Patch(p) if p.mode == Mode::Hide && p.hidden.len() == 32),
+        "{expected:?}"
+    );
+    let video = file(db, job, ".mkv").await;
+    assert_eq!(stored(db, &video).await, Some(expected));
+    let lines = filter_lines(&video.name);
+    assert_eq!(lines.len(), 1, "{lines:#?}");
+    assert!(lines[0].contains(" DEBUG "), "{lines:#?}");
+    assert!(lines[0].contains("mode=Hide"), "{lines:#?}");
+    assert!(lines[0].contains("hidden=32"), "{lines:#?}");
+    assert!(lines[0].contains("blocks="), "{lines:#?}");
+    remove_set(&path);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn many_subtitles_without_a_hiding_patch_get_the_trim_and_warn_only_with_hiding_on() {
+    logs();
+    let spec = MkvSpec {
+        statistics: false,
+        ..MkvSpec::many_subtitles(10, 1025)
+    };
+    let mkv = spec.generate();
+    let clip = posted("c", "Clip.mkv", mkv.data.clone());
+    let server = LoopbackServer::start(clip.articles.clone()).await.unwrap();
+    let xml = nzb(&[&clip]);
+
+    let no = work_out(read_whole(&mkv.data), Mode::Hide).unwrap_err();
+    assert!(matches!(no, NoPatch::NoFrameCount { .. }), "{no}");
+    let trim = Outcome::from(work_out(read_whole(&mkv.data), Mode::Trim));
+    assert!(
+        matches!(&trim, Outcome::Patch(p) if p.mode == Mode::Trim),
+        "{trim:?}"
+    );
+
+    let path = temp_db();
+    let job = "tf-hide-fallback";
+    let queue = import(&server, &path, job, &xml, true, true).await;
+    let video = file(queue.db(), job, ".mkv").await;
+    assert_eq!(stored(queue.db(), &video).await.as_ref(), Some(&trim));
+    let lines = filter_lines(&video.name);
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+    let warnings: Vec<&String> = lines.iter().filter(|l| l.contains(" WARN ")).collect();
+    assert_eq!(warnings.len(), 1, "{lines:#?}");
+    assert!(warnings[0].contains(&no.to_string()), "{lines:#?}");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains(" DEBUG ") && l.contains("mode=Trim")),
+        "{lines:#?}"
+    );
+    remove_set(&path);
+
+    let path = temp_db();
+    let job = "tf-hide-off";
+    let queue = import(&server, &path, job, &xml, true, false).await;
+    let video = file(queue.db(), job, ".mkv").await;
+    assert_eq!(stored(queue.db(), &video).await.as_ref(), Some(&trim));
+    let lines = filter_lines(&video.name);
+    assert_eq!(lines.len(), 1, "{lines:#?}");
+    assert!(lines[0].contains(" DEBUG "), "{lines:#?}");
+    assert!(lines[0].contains("mode=Trim"), "{lines:#?}");
+    remove_set(&path);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_hiding_on_few_subtitles_get_the_trim_and_log_only_at_debug() {
+    logs();
+    let mkv = MkvSpec::many_subtitles(8, 1025).generate();
+    let clip = posted("c", "Clip.mkv", mkv.data.clone());
+    let server = LoopbackServer::start(clip.articles.clone()).await.unwrap();
+    let path = temp_db();
+    let job = "tf-few";
+    let queue = import(&server, &path, job, &nzb(&[&clip]), true, true).await;
+    let db = queue.db();
+
+    assert_eq!(
+        work_out(read_whole(&mkv.data), Mode::Hide),
+        Err(NoPatch::FewSubtitles { subtitles: 8 })
+    );
+    let expected = Outcome::from(work_out(read_whole(&mkv.data), Mode::Trim));
+    assert!(
+        matches!(&expected, Outcome::Patch(p) if p.mode == Mode::Trim),
+        "{expected:?}"
+    );
+    let video = file(db, job, ".mkv").await;
+    assert_eq!(stored(db, &video).await, Some(expected));
+    let lines = filter_lines(&video.name);
+    assert_eq!(lines.len(), 1, "{lines:#?}");
+    assert!(lines[0].contains(" DEBUG "), "{lines:#?}");
+    assert!(lines[0].contains("mode=Trim"), "{lines:#?}");
+    remove_set(&path);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_subtitle_cue_points_store_the_reason_and_warn_only_when_hiding_was_wanted() {
     logs();
     let spec = MkvSpec {
         cue_subtitles: false,
@@ -311,49 +431,38 @@ async fn many_subtitles_without_a_patch_warn_once_with_the_reason() {
     let mkv = spec.generate();
     let clip = posted("c", "Clip.mkv", mkv.data.clone());
     let server = LoopbackServer::start(clip.articles.clone()).await.unwrap();
+    let xml = nzb(&[&clip]);
+
+    let no = work_out(read_whole(&mkv.data), Mode::Trim).unwrap_err();
+    assert_eq!(no, NoPatch::NoSubtitleCues);
+    let expected = Outcome::NoPatch {
+        reason: "the Cues hold no cue points of subtitle tracks".into(),
+    };
+
     let path = temp_db();
     let job = "tf-uncued";
-    let queue = import(&server, &path, job, &nzb(&[&clip]), true).await;
-    let db = queue.db();
-
-    let no = work_out(read_whole(&mkv.data), Mode::Hide).unwrap_err();
-    assert!(matches!(no, NoPatch::CueCountDiffers { .. }), "{no}");
-    let video = file(db, job, ".mkv").await;
-    assert_eq!(
-        stored(db, &video).await,
-        Some(Outcome::NoPatch {
-            reason: no.to_string()
-        })
-    );
-    let lines = filter_lines(&video.name);
-    assert_eq!(lines.len(), 1, "{lines:#?}");
-    assert!(lines[0].contains(" WARN "), "{lines:#?}");
-    assert!(lines[0].contains(&no.to_string()), "{lines:#?}");
-    remove_set(&path);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn few_subtitles_get_no_patch_and_log_only_at_debug() {
-    logs();
-    let mkv = MkvSpec::many_subtitles(8, 1025).generate();
-    let clip = posted("c", "Clip.mkv", mkv.data.clone());
-    let server = LoopbackServer::start(clip.articles.clone()).await.unwrap();
-    let path = temp_db();
-    let job = "tf-few";
-    let queue = import(&server, &path, job, &nzb(&[&clip]), true).await;
-    let db = queue.db();
-
-    let video = file(db, job, ".mkv").await;
-    assert_eq!(
-        stored(db, &video).await,
-        Some(Outcome::NoPatch {
-            reason: NoPatch::FewSubtitles { subtitles: 8 }.to_string()
-        })
-    );
+    let queue = import(&server, &path, job, &xml, true, false).await;
+    let video = file(queue.db(), job, ".mkv").await;
+    assert_eq!(stored(queue.db(), &video).await.as_ref(), Some(&expected));
     let lines = filter_lines(&video.name);
     assert_eq!(lines.len(), 1, "{lines:#?}");
     assert!(lines[0].contains(" DEBUG "), "{lines:#?}");
-    assert!(lines[0].contains("reason="), "{lines:#?}");
+    assert!(lines[0].contains(&no.to_string()), "{lines:#?}");
+    remove_set(&path);
+
+    // With hiding on, the hiding patch was wanted for more than 8 subtitle tracks: one
+    // warning with its reason, and the trim's reason stored and logged at debug.
+    let hide = work_out(read_whole(&mkv.data), Mode::Hide).unwrap_err();
+    let path = temp_db();
+    let job = "tf-uncued-hide";
+    let queue = import(&server, &path, job, &xml, true, true).await;
+    let video = file(queue.db(), job, ".mkv").await;
+    assert_eq!(stored(queue.db(), &video).await.as_ref(), Some(&expected));
+    let lines = filter_lines(&video.name);
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+    let warnings: Vec<&String> = lines.iter().filter(|l| l.contains(" WARN ")).collect();
+    assert_eq!(warnings.len(), 1, "{lines:#?}");
+    assert!(warnings[0].contains(&hide.to_string()), "{lines:#?}");
     remove_set(&path);
 }
 
@@ -366,7 +475,7 @@ async fn a_video_that_is_not_matroska_is_decided_from_bytes_already_held() {
 
     let path = temp_db();
     let before = server.body_commands();
-    let queue = import(&server, &path, "tf-mp4-off", &xml, false).await;
+    let queue = import(&server, &path, "tf-mp4-off", &xml, false, false).await;
     let off = server.body_commands() - before;
     let video = file(queue.db(), "tf-mp4-off", ".mp4").await;
     assert_eq!(stored(queue.db(), &video).await, None);
@@ -374,7 +483,7 @@ async fn a_video_that_is_not_matroska_is_decided_from_bytes_already_held() {
 
     let path = temp_db();
     let before = server.body_commands();
-    let queue = import(&server, &path, "tf-mp4", &xml, true).await;
+    let queue = import(&server, &path, "tf-mp4", &xml, true, false).await;
     assert_eq!(
         server.body_commands() - before,
         off,
@@ -402,10 +511,10 @@ async fn an_unreadable_matroska_file_stores_the_reader_s_reason() {
     let server = LoopbackServer::start(clip.articles.clone()).await.unwrap();
     let path = temp_db();
     let job = "tf-unreadable";
-    let queue = import(&server, &path, job, &nzb(&[&clip]), true).await;
+    let queue = import(&server, &path, job, &nzb(&[&clip]), true, false).await;
     let db = queue.db();
 
-    let no = work_out(read_whole(&data), Mode::Hide).unwrap_err();
+    let no = work_out(read_whole(&data), Mode::Trim).unwrap_err();
     assert!(
         matches!(no, NoPatch::Unreadable(_) | NoPatch::NotMatroska(_)),
         "{no}"
@@ -441,7 +550,7 @@ async fn a_cues_article_missing_everywhere_stores_the_reason_and_the_import_comp
     let server = LoopbackServer::start(served).await.unwrap();
     let path = temp_db();
     let job = "tf-missing";
-    let queue = import(&server, &path, job, &nzb(&[&clip]), true).await;
+    let queue = import(&server, &path, job, &nzb(&[&clip]), true, false).await;
     let db = queue.db();
 
     let video = file(db, job, ".mkv").await;
@@ -460,19 +569,21 @@ async fn a_cues_article_missing_everywhere_stores_the_reason_and_the_import_comp
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn with_the_flag_off_nothing_is_worked_out_or_logged() {
+async fn with_the_flag_off_nothing_is_worked_out_or_logged_whatever_hiding_says() {
     logs();
     let mkv = MkvSpec::many_subtitles(34, 1025).generate();
     let clip = posted("c", "Clip.mkv", mkv.data.clone());
     let server = LoopbackServer::start(clip.articles.clone()).await.unwrap();
-    let path = temp_db();
-    let job = "tf-off";
-    let queue = import(&server, &path, job, &nzb(&[&clip]), false).await;
-    let db = queue.db();
+    let xml = nzb(&[&clip]);
+    for (job, hide) in [("tf-off", false), ("tf-off-hide", true)] {
+        let path = temp_db();
+        let queue = import(&server, &path, job, &xml, false, hide).await;
+        let db = queue.db();
 
-    let video = file(db, job, ".mkv").await;
-    assert_eq!(stored(db, &video).await, None);
-    assert_eq!(outcome_blobs(db).await, 0);
-    assert_eq!(filter_lines(&video.name), Vec::<String>::new());
-    remove_set(&path);
+        let video = file(db, job, ".mkv").await;
+        assert_eq!(stored(db, &video).await, None, "{job}");
+        assert_eq!(outcome_blobs(db).await, 0, "{job}");
+        assert_eq!(filter_lines(&video.name), Vec::<String>::new(), "{job}");
+        remove_set(&path);
+    }
 }

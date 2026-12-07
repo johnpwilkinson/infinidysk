@@ -12,6 +12,8 @@
 
 use std::collections::BTreeSet;
 
+use serde::{Deserialize, Serialize};
+
 use crate::ByteRange;
 use crate::mkv::{self, CLUSTER, CUES, Cues, Mkv, Track, TrackKind, element_header, vint};
 
@@ -29,7 +31,7 @@ const BLOCK: u32 = 0xA1;
 const VOID: u8 = 0xEC;
 
 /// How to hide the surplus subtitle tracks of one file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Patch {
     /// Track numbers of the hidden tracks, in track order.
     pub hidden: Vec<u64>,
@@ -40,7 +42,7 @@ pub struct Patch {
 }
 
 /// Overwrite the file bytes from `at` with `bytes`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Edit {
     pub at: u64,
     pub bytes: Vec<u8>,
@@ -58,7 +60,7 @@ impl Edit {
 }
 
 /// One block of a hidden track, where the Cues say it is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HiddenBlock {
     pub track: u64,
     /// Absolute offset of the Cluster that holds the block.
@@ -97,6 +99,27 @@ pub enum NoPatch {
     NoBlockPosition { track: u64 },
     #[error("the rewritten Cues would leave a 1-byte gap, which no Void can fill")]
     CuesGap,
+}
+
+/// What [`work_out`] decided for one file, as it is stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Outcome {
+    Patch(Patch),
+    /// The [`NoPatch`] text.
+    NoPatch {
+        reason: String,
+    },
+}
+
+impl From<Result<Patch, NoPatch>> for Outcome {
+    fn from(result: Result<Patch, NoPatch>) -> Self {
+        match result {
+            Ok(patch) => Self::Patch(patch),
+            Err(no) => Self::NoPatch {
+                reason: no.to_string(),
+            },
+        }
+    }
 }
 
 const fn corrupt(offset: u64, reason: &'static str) -> NoPatch {

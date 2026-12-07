@@ -32,8 +32,8 @@ mod webdav;
 
 pub use self::arr::{ArrInstance, ArrOptions, ArrProfile};
 pub use self::auth::{Auth, AuthMode, Oidc};
-pub(crate) use self::experiments::IDLE_MEMORY_TRIM;
 use self::experiments::known_experiments;
+pub(crate) use self::experiments::{ENGLISH_SUBTITLES, IDLE_MEMORY_TRIM};
 pub use self::experiments::{EXPERIMENTS, Experiment};
 pub use self::health::{Health, UnownedAction};
 pub use self::imports::{ImportStrategy, Imports, LibraryDir};

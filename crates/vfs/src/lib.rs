@@ -6,6 +6,9 @@
 //!   its `/.ids` path under the mount directory.
 //! - `/nzbs/<category>/<file>`: queued NZBs.
 //! - `/README`.
+//!
+//! With [`Vfs::with_subtitles`], a video stored with an SRT file has it beside it as
+//! `<stem>.en.srt` in `/content` and `/completed-symlinks`, and as `<id>.en.srt` in `/.ids`.
 
 mod fence;
 mod hide;
@@ -21,8 +24,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use infinidysk_core::name::fold;
+use infinidysk_core::subtitle::{SRT_SUFFIX, srt_name};
 use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, blob};
-use infinidysk_db::{Db, HealthState, Item, QueueEntry};
+use infinidysk_db::{Db, HealthState, Item, QueueEntry, Subtitle};
 use infinidysk_nntp::Client;
 use infinidysk_stream::{Budget, Cache, Fault, Gaps};
 use uuid::Uuid;
@@ -103,6 +108,13 @@ pub enum Node {
         item: Item,
         target: String,
     },
+    /// The SRT file stored with a video, in `/content` or `/.ids`. `item` is the video's
+    /// item renamed: its name and size are the SRT's, its path the SRT's `/content` path,
+    /// and it has no metadata or NZB blob.
+    Subtitle {
+        item: Item,
+        blob: BlobId,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,9 +129,10 @@ impl Node {
         match self {
             Self::Root => String::new(),
             Self::Readme => "README".to_owned(),
-            Self::Item(item) | Self::Links(Some(item)) | Self::Link { item, .. } => {
-                item.name.clone()
-            }
+            Self::Item(item)
+            | Self::Links(Some(item))
+            | Self::Link { item, .. }
+            | Self::Subtitle { item, .. } => item.name.clone(),
             Self::Shard(prefix) if prefix.is_empty() => ".ids".to_owned(),
             Self::Shard(prefix) => prefix[prefix.len() - 1..].to_owned(),
             Self::IdFile(item) => item.id.to_string(),
@@ -139,7 +152,11 @@ impl Node {
                 Kind::Dir
             }
             Self::Link { .. } => Kind::Symlink,
-            Self::Readme | Self::Item(_) | Self::IdFile(_) | Self::Nzb(_) => Kind::File,
+            Self::Readme
+            | Self::Item(_)
+            | Self::IdFile(_)
+            | Self::Nzb(_)
+            | Self::Subtitle { .. } => Kind::File,
         }
     }
 
@@ -147,7 +164,9 @@ impl Node {
     pub fn size(&self) -> u64 {
         match self {
             Self::Readme => README.len() as u64,
-            Self::Item(item) | Self::IdFile(item) => item.size.unwrap_or(0),
+            Self::Item(item) | Self::IdFile(item) | Self::Subtitle { item, .. } => {
+                item.size.unwrap_or(0)
+            }
             Self::Nzb(entry) => entry.nzb_size,
             Self::Link { target, .. } => target.len() as u64,
             _ => 0,
@@ -160,7 +179,8 @@ impl Node {
             Self::Item(item)
             | Self::IdFile(item)
             | Self::Links(Some(item))
-            | Self::Link { item, .. } => item.created_at,
+            | Self::Link { item, .. }
+            | Self::Subtitle { item, .. } => item.created_at,
             Self::Nzb(entry) => entry.created_at,
             _ => 0,
         };
@@ -213,6 +233,8 @@ pub struct Vfs {
     /// fetching and decoding it.
     metas: Metas,
     deleted: Arc<hide::Deleted>,
+    /// List and serve the SRT files stored with videos.
+    subtitles: bool,
 }
 
 // ponytail: a fixed 64 MB, about 570k segments; make it a setting if libraries outgrow it.
@@ -274,7 +296,17 @@ impl Vfs {
                 quick_cache::sync::DefaultLifecycle::default(),
             ),
             deleted: Arc::default(),
+            subtitles: false,
         }
+    }
+
+    /// Lists and serves the SRT file stored with a video beside it: `<stem>.en.srt` in
+    /// `/content` and `/completed-symlinks`, `<id>.en.srt` in `/.ids`. Off, the tree holds
+    /// no SRT and looks none up.
+    #[must_use]
+    pub const fn with_subtitles(mut self) -> Self {
+        self.subtitles = true;
+        self
     }
 
     /// Lets [`Self::begin_publication`] replace bytes under open readers.
@@ -381,12 +413,21 @@ impl Vfs {
         };
         match *top {
             "README" if rest.is_empty() => Ok(Some(Node::Readme)),
-            "content" => Ok(self
-                .db
-                .item_by_path(&content_path(rest))
-                .await?
-                .filter(visible)
-                .map(Node::Item)),
+            "content" => {
+                let found = self
+                    .db
+                    .item_by_path(&content_path(rest))
+                    .await?
+                    .filter(visible)
+                    .map(Node::Item);
+                if found.is_some() || !self.subtitles {
+                    return Ok(found);
+                }
+                Ok(self
+                    .srt_at(rest)
+                    .await?
+                    .map(|(item, blob)| Node::Subtitle { item, blob }))
+            }
             ".ids" => self.lookup_id(rest).await,
             "nzbs" => self.lookup_nzb(rest).await,
             "completed-symlinks" => self.lookup_link(rest).await,
@@ -407,7 +448,10 @@ impl Vfs {
             return Ok(file.is_empty().then_some(Node::Shard(prefix)));
         };
         let Ok(id) = name.parse::<ItemId>() else {
-            return Ok(None);
+            if !self.subtitles {
+                return Ok(None);
+            }
+            return self.srt_by_id(&prefix, name).await;
         };
         if *name != id.to_string() || !name.starts_with(&prefix) {
             return Ok(None);
@@ -451,7 +495,10 @@ impl Vfs {
             .await?
             .filter(visible)
         else {
-            return Ok(None);
+            if !self.subtitles || rest.len() < 3 {
+                return Ok(None);
+            }
+            return self.srt_link_at(rest).await;
         };
         let job = match rest.len() {
             1 => None,
@@ -505,6 +552,89 @@ impl Vfs {
         Node::Link { item, target }
     }
 
+    /// The link to the SRT item `srt`: its video's `/.ids` entry with [`SRT_SUFFIX`].
+    fn srt_link(&self, srt: Item) -> Node {
+        let target = format!("{}{SRT_SUFFIX}", self.id_link(srt.id));
+        Node::Link { item: srt, target }
+    }
+
+    /// The SRT at `/content/<rest…>`, as its renamed video item and blob, when no real
+    /// item there or a sibling's folded name takes the path.
+    async fn srt_at(&self, rest: &[&str]) -> Result<Option<(Item, BlobId)>, Error> {
+        let Some((name, dir)) = rest.split_last() else {
+            return Ok(None);
+        };
+        if !name.ends_with(SRT_SUFFIX) {
+            return Ok(None);
+        }
+        let Some(parent) = self
+            .db
+            .item_by_path(&content_path(dir))
+            .await?
+            .filter(|p| p.kind == ItemKind::Directory)
+        else {
+            return Ok(None);
+        };
+        if self.db.has_child_named(parent.id, name).await? {
+            return Ok(None);
+        }
+        for (id, subtitle) in self.db.subtitles(parent.id).await? {
+            let Some(video) = self.db.item(id).await?.filter(visible) else {
+                continue;
+            };
+            if srt_name(&video.name).as_deref() == Some(*name) {
+                return Ok(
+                    srt_item(&video, subtitle, (*name).to_owned()).map(|i| (i, subtitle.blob))
+                );
+            }
+        }
+        Ok(None)
+    }
+
+    /// `/completed-symlinks/<rest…>` as the link to an SRT, while its download is completed.
+    async fn srt_link_at(&self, rest: &[&str]) -> Result<Option<Node>, Error> {
+        let Some((srt, _)) = self.srt_at(rest).await? else {
+            return Ok(None);
+        };
+        let Some(job) = self.db.item_by_path(&content_path(&rest[..2])).await? else {
+            return Ok(None);
+        };
+        if !self.db.is_completed_dir(job.id).await? {
+            return Ok(None);
+        }
+        Ok(Some(self.srt_link(srt)))
+    }
+
+    /// `/.ids/<prefix…>/<name>` as `<id>.en.srt`: the SRT stored with visible file `<id>`.
+    async fn srt_by_id(&self, prefix: &str, name: &str) -> Result<Option<Node>, Error> {
+        let Some(id) = name.strip_suffix(SRT_SUFFIX) else {
+            return Ok(None);
+        };
+        let Ok(item) = id.parse::<ItemId>() else {
+            return Ok(None);
+        };
+        if id != item.to_string() || !id.starts_with(prefix) {
+            return Ok(None);
+        }
+        let Some(video) = self
+            .db
+            .item(item)
+            .await?
+            .filter(|i| i.kind != ItemKind::Directory && visible(i))
+        else {
+            return Ok(None);
+        };
+        let Some(subtitle) = self.db.subtitle(item).await? else {
+            return Ok(None);
+        };
+        Ok(
+            srt_item(&video, subtitle, name.to_owned()).map(|item| Node::Subtitle {
+                item,
+                blob: subtitle.blob,
+            }),
+        )
+    }
+
     /// Where a file's `/.ids` entry is under the mount directory; links point here.
     pub fn id_link(&self, id: ItemId) -> String {
         format!("{}/{}", self.mount_dir, id.ids_path())
@@ -527,6 +657,16 @@ impl Vfs {
                     Node::Nzbs,
                 ]
             }
+            Node::Item(item) if item.kind == ItemKind::Directory && self.subtitles => {
+                let children = self.db.children(item.id).await?;
+                let srts = self.db.subtitles(item.id).await?;
+                let mut nodes = Vec::with_capacity(children.len());
+                for (child, srt) in with_srts(children, &srts) {
+                    nodes.push(Node::Item(child));
+                    nodes.extend(srt.map(|(item, blob)| Node::Subtitle { item, blob }));
+                }
+                nodes
+            }
             Node::Item(item) if item.kind == ItemKind::Directory => self
                 .db
                 .children(item.id)
@@ -539,6 +679,29 @@ impl Vfs {
                 .iter()
                 .map(|c| Node::Shard(format!("{prefix}{}", char::from(*c))))
                 .collect(),
+            Node::Shard(prefix) if self.subtitles => {
+                let (start, end) = id_range(prefix)?;
+                let files = self.db.files_in_id_range(start, end).await?;
+                let srts: HashMap<ItemId, Subtitle> = self
+                    .db
+                    .subtitles_in_id_range(start, end)
+                    .await?
+                    .into_iter()
+                    .collect();
+                let mut nodes = Vec::with_capacity(files.len());
+                for file in files.into_iter().filter(visible) {
+                    let srt = srts.get(&file.id).and_then(|&subtitle| {
+                        let name = format!("{}{SRT_SUFFIX}", file.id);
+                        srt_item(&file, subtitle, name).map(|item| Node::Subtitle {
+                            item,
+                            blob: subtitle.blob,
+                        })
+                    });
+                    nodes.push(Node::IdFile(file));
+                    nodes.extend(srt);
+                }
+                nodes
+            }
             Node::Shard(prefix) => {
                 let (start, end) = id_range(prefix)?;
                 self.db
@@ -589,6 +752,25 @@ impl Vfs {
                 .filter(|i| !self.deleted.hides(&i.path, Instant::now()))
                 .map(|i| Node::Links(Some(i)))
                 .collect(),
+            Node::Links(Some(dir)) if self.subtitles => {
+                let children = self.db.children(dir.id).await?;
+                let srts = self.db.subtitles(dir.id).await?;
+                let mut nodes = Vec::with_capacity(children.len());
+                for (child, srt) in with_srts(children, &srts) {
+                    if !self.deleted.hides(&child.path, Instant::now()) {
+                        nodes.push(match child.kind {
+                            ItemKind::Directory => Node::Links(Some(child)),
+                            _ => self.link(child),
+                        });
+                    }
+                    if let Some((srt, _)) = srt
+                        && !self.deleted.hides(&srt.path, Instant::now())
+                    {
+                        nodes.push(self.srt_link(srt));
+                    }
+                }
+                nodes
+            }
             Node::Links(Some(dir)) => self
                 .db
                 .children(dir.id)
@@ -619,6 +801,14 @@ impl Vfs {
                     .await?
                     .ok_or(Error::Corrupt("NZB blob is missing"))?;
                 memory(blob::decode_nzb(&raw)?)
+            }
+            Node::Subtitle { blob: id, .. } => {
+                let raw = self
+                    .db
+                    .blob(*id)
+                    .await?
+                    .ok_or(Error::Corrupt("subtitle blob is missing"))?;
+                memory(blob::decode_subtitle(&raw)?)
             }
             Node::Item(item) | Node::IdFile(item) if item.kind != ItemKind::Directory => {
                 let Opening {
@@ -796,6 +986,51 @@ impl Vfs {
 /// Hidden files wait for their replacement and are not served.
 fn visible(item: &Item) -> bool {
     item.health_state != HealthState::Hidden
+}
+
+/// The SRT stored with `video` as an item of its own: the video's item named `name`, at
+/// the SRT's `/content` path, the SRT's size and no blobs. `None` when the video's name
+/// gives no SRT name.
+fn srt_item(video: &Item, subtitle: Subtitle, name: String) -> Option<Item> {
+    let srt = srt_name(&video.name)?;
+    let (dir, _) = video.path.rsplit_once('/')?;
+    Some(Item {
+        name,
+        path: format!("{dir}/{srt}"),
+        size: Some(subtitle.size),
+        meta_blob: None,
+        nzb_blob: None,
+        ..video.clone()
+    })
+}
+
+/// The visible `children`, in order, each with the SRT item and blob listed right after
+/// it. An SRT is left out when a child or an earlier SRT has its name, compared folded.
+fn with_srts(
+    children: Vec<Item>,
+    srts: &[(ItemId, Subtitle)],
+) -> Vec<(Item, Option<(Item, BlobId)>)> {
+    let mut taken: std::collections::HashSet<String> =
+        children.iter().map(|c| fold(&c.name)).collect();
+    let srts: HashMap<ItemId, Subtitle> = srts.iter().copied().collect();
+    children
+        .into_iter()
+        .filter(visible)
+        .map(|child| {
+            let srt = srts
+                .get(&child.id)
+                .filter(|_| child.kind != ItemKind::Directory)
+                .and_then(|&subtitle| {
+                    let name = srt_name(&child.name)?;
+                    taken
+                        .insert(fold(&name))
+                        .then(|| srt_item(&child, subtitle, name))
+                        .flatten()
+                        .map(|item| (item, subtitle.blob))
+                });
+            (child, srt)
+        })
+        .collect()
 }
 
 /// `/content/<rest…>` for path components `rest`.

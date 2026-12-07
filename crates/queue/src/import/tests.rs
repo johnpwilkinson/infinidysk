@@ -1226,3 +1226,43 @@ async fn join_all_admits_a_bounded_window_and_keeps_order() {
     task.abort();
     until(|| dropped.load(Ordering::SeqCst) == started.load(Ordering::SeqCst)).await;
 }
+
+#[test]
+fn segment_ids_name_the_articles_under_a_range() {
+    let segment = |id: &str| Segment {
+        id: id.to_owned(),
+        size: 10,
+        fallbacks: vec![],
+    };
+    // A member whose bytes start 5 bytes into its first article, as stored archive
+    // members do.
+    let part = FilePart {
+        segments: Segments {
+            items: vec![segment("a"), segment("b"), segment("c")],
+            sizes_trusted: true,
+            ..Segments::default()
+        },
+        offset: 0,
+        data: ByteRange { start: 5, end: 30 },
+        split_after: false,
+        proof: None,
+    };
+    let meta = |crypt| {
+        FileMeta::Multipart(MultipartFile {
+            parts: vec![part.clone()],
+            crypt,
+        })
+    };
+    let volume = Volume::of("member.mkv".into(), &meta(None));
+    assert_eq!(volume.segment_ids(0..4), ["a"]);
+    assert_eq!(volume.segment_ids(3..7), ["a", "b"]);
+    assert_eq!(volume.segment_ids(14..25), ["b", "c"]);
+    assert_eq!(volume.segment_ids(15..25), ["c"]);
+    let encrypted = meta(Some(infinidysk_core::crypt::Crypt {
+        key: infinidysk_core::crypt::Key::Aes256([1; 32]),
+        iv: [2; 16],
+        size: 25,
+    }));
+    let volume = Volume::of("member.mkv".into(), &encrypted);
+    assert_eq!(volume.segment_ids(0..4), Vec::<String>::new());
+}

@@ -11,9 +11,15 @@ use uuid::Uuid;
 
 use crate::{
     Change, DELETE_UNUSED_BLOB, Db, EMPTY_DIR, Error, Guarded, HealthState, Item, ItemRow,
-    JobStatus, ListingChange, Pool, RELEASE_NZB, SUBTREE_BLOBS, delete_subtree, insert_rows,
-    item_columns, now_ms, on, release_nzb, select_items,
+    JobStatus, ListingChange, Pool, RELEASE_NZB, SUBTREE_BLOBS, Subtitle, delete_subtree,
+    insert_rows, item_columns, now_ms, on, release_nzb, select_items,
 };
+
+fn subtitle_rows(rows: Vec<(Uuid, Uuid, Option<i64>)>) -> Result<Vec<(ItemId, Subtitle)>, Error> {
+    rows.into_iter()
+        .map(|(id, blob, size)| Ok((ItemId(id), Subtitle::from_row(blob, size)?)))
+        .collect()
+}
 
 /// `1` when a file is anywhere below item `$1`.
 const HOLDS_FILES: &str = "WITH RECURSIVE sub (id) AS ( \
@@ -70,6 +76,43 @@ impl Db {
             .fetch_all(pool)
             .await?);
         rows.into_iter().map(Item::try_from).collect()
+    }
+
+    /// The SRT file stored with item `item`, if any.
+    pub async fn subtitle(&self, item: ItemId) -> Result<Option<Subtitle>, Error> {
+        let sql = "SELECT subtitle_blob, subtitle_size FROM items \
+                   WHERE id = $1 AND subtitle_blob IS NOT NULL";
+        let row: Option<(Uuid, Option<i64>)> =
+            on!(self, pool => sqlx::query_as(sql).bind(item.0).fetch_optional(pool).await?);
+        row.map(|(blob, size)| Subtitle::from_row(blob, size))
+            .transpose()
+    }
+
+    /// The SRT files stored with children of `parent`, by child.
+    pub async fn subtitles(&self, parent: ItemId) -> Result<Vec<(ItemId, Subtitle)>, Error> {
+        let sql = "SELECT id, subtitle_blob, subtitle_size FROM items \
+                   WHERE parent_id = $1 AND subtitle_blob IS NOT NULL";
+        let rows: Vec<(Uuid, Uuid, Option<i64>)> =
+            on!(self, pool => sqlx::query_as(sql).bind(parent.0).fetch_all(pool).await?);
+        subtitle_rows(rows)
+    }
+
+    /// The SRT files stored with items whose ids are in `start..end`, by item, ordered by
+    /// id as [`Db::files_in_id_range`] orders them.
+    pub async fn subtitles_in_id_range(
+        &self,
+        start: ItemId,
+        end: Option<ItemId>,
+    ) -> Result<Vec<(ItemId, Subtitle)>, Error> {
+        let sql = "SELECT id, subtitle_blob, subtitle_size FROM items \
+                   WHERE id >= $1 AND ($2 IS NULL OR id < $2) AND subtitle_blob IS NOT NULL \
+                   ORDER BY id";
+        let rows: Vec<(Uuid, Uuid, Option<i64>)> = on!(self, pool => sqlx::query_as(sql)
+            .bind(start.0)
+            .bind(end.map(|e| e.0))
+            .fetch_all(pool)
+            .await?);
+        subtitle_rows(rows)
     }
 
     /// Children of `parent` that are the directory of a completed download, by name.

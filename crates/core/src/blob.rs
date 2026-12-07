@@ -1,9 +1,9 @@
-//! Blob format for file metadata and original NZBs.
+//! Blob format for file metadata, original NZBs and subtitles made at import.
 //!
 //! ```text
 //! offset  size  field
 //! 0       3     magic "IDB"
-//! 3       1     kind: 1 = file metadata, 2 = NZB
+//! 3       1     kind: 1 = file metadata, 2 = NZB, 3 = subtitle
 //! 4       2     schema version, little-endian u16
 //! 6       ..    one zstd frame
 //! ```
@@ -11,7 +11,8 @@
 //! Metadata uses the postcard wire format (<https://postcard.jamesmunns.com/wire-format>)
 //! with the versioned layouts below: field order is the struct field order,
 //! integers are varints, enums are a varint variant index. An NZB blob payload is the NZB
-//! XML exactly as received.
+//! XML exactly as received. A subtitle blob payload (version 1) is an SRT file's UTF-8
+//! bytes.
 //!
 //! Postcard has no field tags, so any layout change needs a new version. Readers keep
 //! decoding every older version (converting to the current types) instead of rewriting
@@ -37,6 +38,8 @@ const HEADER_LEN: usize = 6;
 pub const META_VERSION: u16 = 5;
 /// Current NZB layout.
 pub const NZB_VERSION: u16 = 1;
+/// Current subtitle layout: the SRT file's UTF-8 bytes.
+pub const SUBTITLE_VERSION: u16 = 1;
 const ZSTD_LEVEL: i32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +47,7 @@ const ZSTD_LEVEL: i32 = 3;
 pub enum Kind {
     Meta = 1,
     Nzb = 2,
+    Subtitle = 3,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -85,6 +89,7 @@ impl<'a> Blob<'a> {
         let kind = match header[3] {
             1 => Kind::Meta,
             2 => Kind::Nzb,
+            3 => Kind::Subtitle,
             other => return Err(Error::UnknownKind(other)),
         };
         Ok(Self {
@@ -281,6 +286,24 @@ pub fn decode_nzb_limited(bytes: &[u8], limit: usize) -> Result<Vec<u8>, Error> 
         1 => Ok(payload),
         version => Err(Error::UnsupportedVersion {
             kind: Kind::Nzb,
+            version,
+        }),
+    }
+}
+
+/// A subtitle blob holding the SRT file `srt`.
+pub fn encode_subtitle(srt: &[u8]) -> Result<Vec<u8>, Error> {
+    encode(Kind::Subtitle, SUBTITLE_VERSION, srt)
+}
+
+/// The SRT file a subtitle blob holds.
+pub fn decode_subtitle(bytes: &[u8]) -> Result<Vec<u8>, Error> {
+    let blob = Blob::parse(bytes)?;
+    let payload = blob.expect(Kind::Subtitle, usize::MAX)?;
+    match blob.version {
+        1 => Ok(payload),
+        version => Err(Error::UnsupportedVersion {
+            kind: Kind::Subtitle,
             version,
         }),
     }
@@ -603,5 +626,51 @@ mod tests {
             Err(Error::UnsupportedVersion { version: 9, .. })
         ));
         assert!(matches!(decode_meta(b"ID"), Err(Error::Header)));
+    }
+
+    #[test]
+    fn subtitles_round_trip_and_pin_their_header() {
+        let srt = "1\n00:00:01,000 --> 00:00:02,500\nline one\n\n".as_bytes();
+        let bytes = encode_subtitle(srt).expect("encodes");
+        assert_eq!(
+            &bytes[..6],
+            b"IDB\x03\x01\x00",
+            "header layout is part of the format"
+        );
+        assert_eq!(decode_subtitle(&bytes).expect("decodes"), srt);
+        assert_eq!(
+            decode_subtitle(&encode_subtitle(b"").unwrap()).unwrap(),
+            b""
+        );
+    }
+
+    #[test]
+    fn subtitle_readers_reject_foreign_kinds_and_future_versions() {
+        let nzb = encode_nzb(b"<nzb/>").expect("encodes");
+        assert!(matches!(
+            decode_subtitle(&nzb),
+            Err(Error::WrongKind { .. })
+        ));
+        let subtitle = encode_subtitle(b"1\n").expect("encodes");
+        assert!(matches!(
+            decode_nzb(&subtitle),
+            Err(Error::WrongKind { .. })
+        ));
+        assert!(matches!(
+            decode_meta(&subtitle),
+            Err(Error::WrongKind { .. })
+        ));
+        let mut future = subtitle;
+        future[4] = 2;
+        assert!(matches!(
+            decode_subtitle(&future),
+            Err(Error::UnsupportedVersion { version: 2, .. })
+        ));
+        let mut unknown = encode_subtitle(b"1\n").unwrap();
+        unknown[3] = 4;
+        assert!(matches!(
+            decode_subtitle(&unknown),
+            Err(Error::UnknownKind(4))
+        ));
     }
 }

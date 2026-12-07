@@ -1093,6 +1093,11 @@ fn build_vfs(
         // Fails only at shutdown, when nobody records damage anymore.
         let _ = fault_tx.send((id, version, index, fault));
     }));
+    let vfs = if infinidysk_core::experiment(config::ENGLISH_SUBTITLES) {
+        vfs.with_subtitles()
+    } else {
+        vfs
+    };
     // Repairs replace bytes under open readers, so every read must coordinate.
     let vfs = Arc::new(if infinidysk_core::experiment("par2-repair") {
         vfs.with_repair_publisher()
@@ -1112,6 +1117,9 @@ fn start_worker(
     queue.set_verifier(Arc::new(FirstCheck { settings, analyzes }));
     if infinidysk_core::experiment("par2-repair") {
         queue.enable_par2();
+    }
+    if infinidysk_core::experiment(config::ENGLISH_SUBTITLES) {
+        queue.enable_subtitles();
     }
     let queue = Arc::clone(queue);
     tokio::spawn(async move { queue.run().await })

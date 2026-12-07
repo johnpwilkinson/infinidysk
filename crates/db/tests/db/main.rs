@@ -8,7 +8,7 @@ use infinidysk_core::{BlobId, ItemId, ItemKind, JobId};
 use infinidysk_db::{
     ArrOwner, Db, Error, FileQuery, FileSort, Handoff, HealthCheck, HealthResult, HealthState,
     HealthStatus, HistoryEntry, HistoryQuery, Item, JobStatus, MediaProbe, OwnedFile, QueueEntry,
-    Recheck, Repair, SubtreeStats,
+    Recheck, Repair, Subtitle, SubtreeStats,
 };
 use items::listing_changes_follow_committed_writes;
 use maintenance::{adoption_during_cleanup_keeps_the_item, unlinked, unread_jobs};
@@ -984,6 +984,99 @@ async fn exercise(db: &Db) {
     guarded_writes_for_files_that_need_action(db).await;
     user_requests_for_files_that_need_action(db).await;
     listing_changes_follow_committed_writes(db).await;
+    subtitles(db).await;
+}
+
+/// A finished job's SRT is stored with its file, found by item, folder and id range, and
+/// goes with the file.
+async fn subtitles(db: &Db) {
+    let content = db
+        .item(ItemId::CONTENT)
+        .await
+        .expect("query")
+        .expect("seeded");
+    let job = QueueEntry {
+        id: JobId::new(),
+        created_at: 1,
+        file_name: "subs.nzb".into(),
+        job_name: "subs".into(),
+        category: "tv".into(),
+        priority: 0,
+        post_processing: 3,
+        nzb_blob: BlobId::new(),
+        nzb_size: 3,
+        total_bytes: 10,
+        paused: false,
+        retry_at: None,
+        attempts: 0,
+        stuck_count: 0,
+        last_error: None,
+        content_hash: None,
+    };
+    db.enqueue(&job, b"nzb").await.expect("enqueue");
+    let dir = Item::child(&content, "subs", ItemKind::Directory).expect("valid");
+    let plain = Item::child(&dir, "a.mkv", ItemKind::NzbFile).expect("valid");
+    let video = Item::child(&dir, "b.mkv", ItemKind::NzbFile).expect("valid");
+    let srt = Subtitle {
+        blob: BlobId::new(),
+        size: 4,
+    };
+    let history = HistoryEntry {
+        id: job.id,
+        created_at: 2,
+        file_name: job.file_name.clone(),
+        job_name: job.job_name.clone(),
+        category: job.category.clone(),
+        status: JobStatus::Completed,
+        total_bytes: job.total_bytes,
+        download_seconds: 1,
+        fail_message: None,
+        download_dir: Some(dir.id),
+        nzb_blob: Some(job.nzb_blob),
+        storage: None,
+    };
+    assert!(
+        db.finish_job_with_subtitles(
+            &history,
+            &[dir.clone(), plain.clone(), video.clone()],
+            &[(srt.blob, b"srt!")],
+            &[],
+            &[(video.id, srt)],
+            &[],
+        )
+        .await
+        .expect("finish")
+    );
+    assert_eq!(db.subtitle(video.id).await.expect("query"), Some(srt));
+    assert_eq!(db.subtitle(plain.id).await.expect("query"), None);
+    assert_eq!(
+        db.subtitles(dir.id).await.expect("query"),
+        [(video.id, srt)]
+    );
+    assert_eq!(
+        db.subtitles_in_id_range(dir.id, None).await.expect("query"),
+        [(video.id, srt)]
+    );
+    assert_eq!(
+        db.subtitles_in_id_range(dir.id, Some(video.id))
+            .await
+            .expect("query"),
+        []
+    );
+    assert_eq!(
+        db.subtitles_in_id_range(video.id, Some(ItemId::new()))
+            .await
+            .expect("query"),
+        [(video.id, srt)]
+    );
+    assert_eq!(
+        db.blob(srt.blob).await.expect("query").as_deref(),
+        Some(&b"srt!"[..])
+    );
+    db.delete_item(video.id).await.expect("delete");
+    assert_eq!(db.blob(srt.blob).await.expect("query"), None);
+    assert_eq!(db.subtitles(dir.id).await.expect("query"), []);
+    db.delete_item(dir.id).await.expect("delete");
 }
 
 #[tokio::test]

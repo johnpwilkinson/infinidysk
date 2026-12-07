@@ -69,7 +69,11 @@ pub struct LoopbackServer {
     stats: Arc<AtomicUsize>,
     quits: Arc<AtomicUsize>,
     logins: Arc<AtomicUsize>,
+    served: Served,
 }
+
+/// Message ids of BODY commands answered 222, in answer order across connections.
+type Served = Arc<Mutex<Vec<String>>>;
 
 /// Per message-id: BODY replies still to stall, for how long, and how many were.
 type Stalls = Arc<Mutex<HashMap<String, (usize, Duration, usize)>>>;
@@ -104,6 +108,7 @@ struct Acceptor {
     stats: Arc<AtomicUsize>,
     quits: Arc<AtomicUsize>,
     logins: Arc<AtomicUsize>,
+    served: Served,
     /// Status line for `AUTHINFO PASS`; `None` accepts every login.
     login_reply: LoginReply,
     stalls: Stalls,
@@ -129,6 +134,7 @@ impl Acceptor {
                     stats: Arc::clone(&self.stats),
                     quits: Arc::clone(&self.quits),
                     logins: Arc::clone(&self.logins),
+                    served: Arc::clone(&self.served),
                     login_reply: Arc::clone(&self.login_reply),
                     stalls: Arc::clone(&self.stalls),
                     holds: Arc::clone(&self.holds),
@@ -267,6 +273,7 @@ impl LoopbackServer {
             stats: Arc::default(),
             quits: Arc::default(),
             logins: Arc::default(),
+            served: Arc::default(),
             login_reply: Arc::default(),
             stalls: Arc::default(),
             holds: Arc::default(),
@@ -281,6 +288,7 @@ impl LoopbackServer {
             stats: Arc::clone(&acceptor.stats),
             quits: Arc::clone(&acceptor.quits),
             logins: Arc::clone(&acceptor.logins),
+            served: Arc::clone(&acceptor.served),
             acceptor,
         })
     }
@@ -337,6 +345,16 @@ impl LoopbackServer {
 
     pub fn stat_commands(&self) -> usize {
         self.stats.load(Ordering::SeqCst)
+    }
+
+    /// Message ids of the BODY commands answered 222 across all connections, in answer
+    /// order; an article fetched twice is listed twice.
+    #[must_use]
+    pub fn served(&self) -> Vec<String> {
+        self.served
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// QUIT commands received across all connections.
@@ -446,6 +464,7 @@ struct Limit {
     stats: Arc<AtomicUsize>,
     quits: Arc<AtomicUsize>,
     logins: Arc<AtomicUsize>,
+    served: Served,
     login_reply: LoginReply,
     stalls: Stalls,
     holds: Holds,
@@ -549,6 +568,11 @@ async fn serve<S: AsyncRead + AsyncWrite>(
                     delay(duration).await;
                 }
                 if let Some(wire) = articles.get(id) {
+                    limit
+                        .served
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(id.to_owned());
                     write
                         .write_all(format!("222 0 <{id}> body follows\r\n").as_bytes())
                         .await?;

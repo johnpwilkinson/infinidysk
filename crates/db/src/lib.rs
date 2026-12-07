@@ -469,6 +469,24 @@ impl TryFrom<ItemRow> for Item {
     }
 }
 
+/// An SRT file stored with a video item: its blob and its size in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Subtitle {
+    pub blob: BlobId,
+    pub size: u64,
+}
+
+impl Subtitle {
+    fn from_row(blob: Uuid, size: Option<i64>) -> Result<Self, Error> {
+        Ok(Self {
+            blob: BlobId(blob),
+            size: size
+                .and_then(|s| u64::try_from(s).ok())
+                .ok_or(Error::Corrupt("subtitle without a valid size"))?,
+        })
+    }
+}
+
 /// Inserts `$blobs` then `$items` (parents before children) on executor `$tx`.
 macro_rules! insert_rows {
     ($tx:expr, $items:expr, $blobs:expr) => {
@@ -525,7 +543,7 @@ pub(crate) use select_items;
 const SUBTREE_BLOBS: &str = "WITH RECURSIVE sub (id) AS ( \
         SELECT id FROM items WHERE id = $1 \
         UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id) \
-    SELECT meta_blob, nzb_blob FROM items WHERE id IN (SELECT id FROM sub)";
+    SELECT meta_blob, nzb_blob, subtitle_blob FROM items WHERE id IN (SELECT id FROM sub)";
 
 /// `(parent, nzb)` of folder `$1` when nothing but `$2` is left in it.
 const EMPTY_DIR: &str = "SELECT parent_id, nzb_blob FROM items d WHERE id = $1 AND kind = 1 \
@@ -538,6 +556,8 @@ macro_rules! unreferenced {
             "NOT EXISTS (SELECT 1 FROM items WHERE meta_blob = ",
             $id,
             " OR nzb_blob = ",
+            $id,
+            " OR subtitle_blob = ",
             $id,
             ") \
              AND NOT EXISTS (SELECT 1 FROM queue WHERE nzb_blob = ",
@@ -596,7 +616,7 @@ pub(crate) use release_nzb;
 macro_rules! delete_subtree {
     ($db:expr, $tx:ident, $id:expr) => {{
         let id: Uuid = $id;
-        let refs: Vec<(Option<Uuid>, Option<Uuid>)> = sqlx::query_as(SUBTREE_BLOBS)
+        let refs: Vec<(Option<Uuid>, Option<Uuid>, Option<Uuid>)> = sqlx::query_as(SUBTREE_BLOBS)
             .bind(id)
             .fetch_all(&mut *$tx)
             .await?;
@@ -612,9 +632,11 @@ macro_rules! delete_subtree {
             .await?
             .rows_affected();
         let (mut meta, mut nzbs): (Vec<Uuid>, Vec<Uuid>) = (Vec::new(), Vec::new());
-        for (m, n) in refs {
+        for (m, n, subtitle) in refs {
             meta.extend(m);
             nzbs.extend(n);
+            // A subtitle blob belongs to its item alone, as a metadata blob does.
+            meta.extend(subtitle);
         }
         // Climb empty folders to the job folder (the one carrying the NZB) and delete it
         // with them; an empty chain that ends anywhere else (a category) stays.

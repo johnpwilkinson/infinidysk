@@ -1,0 +1,194 @@
+//! The English SRT of each MKV output, made from the file's own subtitle blocks
+//! ([`infinidysk_core::subtitle`]) and read through the job like the rest of the import.
+//! A file whose SRT cannot be made gets none; the import goes on as without this step.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Instant;
+
+use infinidysk_core::ByteRange;
+use infinidysk_core::name::fold;
+use infinidysk_core::subtitle::{Reader, Srt, Step, srt_name};
+
+use super::articles::join_all;
+use super::{Job, Output, Volume};
+
+/// Each output's SRT, by output index: `None` for files that get none.
+pub(super) async fn make(job: &Arc<Job>, outputs: &[Output]) -> Vec<Option<Vec<u8>>> {
+    let names = names(outputs);
+    // Bodies the job held before this step stay; those it fetches go once read.
+    let held: Arc<HashSet<String>> = Arc::new(job.bodies().entries.keys().cloned().collect());
+    join_all(outputs.iter().zip(names).map(|(output, srt)| {
+        let job = Arc::clone(job);
+        let held = Arc::clone(&held);
+        let file = output.path.join("/");
+        let volume = Arc::new(Volume::of(file.clone(), &output.meta));
+        async move {
+            srt?;
+            let started = Instant::now();
+            match read(&job, &volume, &held).await {
+                Ok((srt, read_bytes)) => {
+                    tracing::debug!(
+                        target: "infinidysk_queue::import",
+                        file,
+                        track = srt.track,
+                        entries = srt.entries,
+                        bytes = srt.text.len(),
+                        read_bytes,
+                        elapsed_ms = u64::try_from(started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                        "made the file's English SRT from its subtitle blocks"
+                    );
+                    Some(srt.text.into_bytes())
+                }
+                Err(reason) => {
+                    tracing::debug!(
+                        target: "infinidysk_queue::import",
+                        file,
+                        reason,
+                        "no English SRT for the file"
+                    );
+                    None
+                }
+            }
+        }
+    }))
+    .await
+}
+
+/// The SRT name of each output, by index: `None` for files that are not MKV, and for one
+/// whose SRT name another output in its folder has (compared folded), or another MKV's
+/// SRT took first.
+fn names(outputs: &[Output]) -> Vec<Option<String>> {
+    let mut taken: HashSet<String> = outputs.iter().map(|o| fold(&o.path.join("/"))).collect();
+    outputs
+        .iter()
+        .map(|output| {
+            let (name, parents) = output.path.split_last()?;
+            let srt = srt_name(name)?;
+            let mut path = parents.to_vec();
+            path.push(srt.clone());
+            if !taken.insert(fold(&path.join("/"))) {
+                tracing::debug!(
+                    target: "infinidysk_queue::import",
+                    file = output.path.join("/"),
+                    reason = "another file in its folder has the SRT's name",
+                    "no English SRT for the file"
+                );
+                return None;
+            }
+            Some(srt)
+        })
+        .collect()
+}
+
+/// Drives the reader over `volume`; the SRT and the bytes read, or why there is none.
+async fn read(
+    job: &Arc<Job>,
+    volume: &Arc<Volume>,
+    held: &Arc<HashSet<String>>,
+) -> Result<(Srt, u64), String> {
+    let mut reader = Reader::new(volume.plain_size());
+    let mut read = Vec::new();
+    let mut read_bytes = 0u64;
+    loop {
+        match reader.next(&read) {
+            Step::Done(done) => {
+                return done
+                    .map(|srt| (srt, read_bytes))
+                    .map_err(|no| no.to_string());
+            }
+            Step::Need(ranges) => {
+                read_bytes += ranges.iter().map(|r| r.len()).sum::<u64>();
+                read = fetch(job, volume, ranges, held).await?;
+            }
+        }
+    }
+}
+
+/// The bytes of `ranges`. A range joins the group before it when its first article is one
+/// that group's ranges cover, so one article is never fetched twice at once nor let go
+/// while another group reads it: groups run concurrently, the ranges of one group one
+/// after another. Volumes that name no segments group by `start / article_size`.
+async fn fetch(
+    job: &Arc<Job>,
+    volume: &Arc<Volume>,
+    mut ranges: Vec<ByteRange>,
+    held: &Arc<HashSet<String>>,
+) -> Result<Vec<(u64, Vec<u8>)>, String> {
+    ranges.sort_by_key(|r| r.start);
+    let article = volume.article_size().max(1);
+    let mut groups: Vec<Vec<ByteRange>> = Vec::new();
+    // The article ids the last group's ranges cover.
+    let mut covered: HashSet<String> = HashSet::new();
+    for range in ranges {
+        let first = volume.segment_ids(range.start..range.start.saturating_add(1));
+        let joins = match (groups.last(), first.first()) {
+            (None, _) => false,
+            (Some(_), Some(id)) => covered.contains(id),
+            (Some(group), None) => group[0].start / article == range.start / article,
+        };
+        if !joins {
+            covered.clear();
+            groups.push(Vec::new());
+        }
+        covered.extend(volume.segment_ids(range.start..range.end));
+        if let Some(group) = groups.last_mut() {
+            group.push(range);
+        }
+    }
+    let groups = join_all(groups.into_iter().map(|group| {
+        let (job, volume, held) = (Arc::clone(job), Arc::clone(volume), Arc::clone(held));
+        async move {
+            let mut out = Vec::with_capacity(group.len());
+            let mut failed = None;
+            for range in &group {
+                match volume.read(&job, range.start, range.len()).await {
+                    Ok(bytes) if bytes.len() as u64 == range.len() => {
+                        out.push((range.start, bytes));
+                    }
+                    Ok(bytes) => {
+                        failed = Some(format!(
+                            "read {} of {} bytes at offset {}",
+                            bytes.len(),
+                            range.len(),
+                            range.start
+                        ));
+                        break;
+                    }
+                    Err(error) => {
+                        failed = Some(format!("reading offset {} failed: {error}", range.start));
+                        break;
+                    }
+                }
+            }
+            forget(&job, &volume, &group, &held);
+            failed.map_or(Ok(out), Err)
+        }
+    }))
+    .await;
+    let mut read = Vec::new();
+    for group in groups {
+        read.extend(group?);
+    }
+    Ok(read)
+}
+
+/// Lets go of the articles `group` fetched that the job did not hold before this step:
+/// nothing reads them again, and a long track touches thousands.
+// ponytail: an encrypted volume names no segments here, so its articles stay held until
+// the import ends. Upgrade path: map plaintext ranges to posted ones as `read_chain` does.
+fn forget(job: &Job, volume: &Volume, group: &[ByteRange], held: &HashSet<String>) {
+    let ids: Vec<String> = group
+        .iter()
+        .flat_map(|r| volume.segment_ids(r.start..r.end))
+        .filter(|id| !held.contains(id))
+        .collect();
+    if ids.is_empty() {
+        return;
+    }
+    let mut bodies = job.bodies();
+    for id in ids {
+        bodies.entries.remove(&id);
+    }
+}

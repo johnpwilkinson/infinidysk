@@ -16,7 +16,7 @@ use infinidysk_core::blob::{self, Blob, Kind};
 use infinidysk_core::mkv::{Mkv, Reader, Step};
 use infinidysk_core::track_filter::{NoPatch, Outcome, work_out};
 use infinidysk_core::{ItemId, media};
-use infinidysk_db::{Db, HistoryEntry, Item, JobStatus};
+use infinidysk_db::{Db, Item, JobStatus};
 use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
 use infinidysk_queue::{Queue, Submission};
 use infinidysk_testkit::{Article, LoopbackServer, MkvSpec, post};
@@ -179,13 +179,7 @@ async fn queue_at(server: &LoopbackServer, path: &Path) -> Queue {
 
 /// Imports `xml` as job `job` (its files take the job's name) with the track filter on or
 /// off.
-async fn import(
-    server: &LoopbackServer,
-    path: &Path,
-    job: &str,
-    xml: &[u8],
-    on: bool,
-) -> (Queue, HistoryEntry) {
+async fn import(server: &LoopbackServer, path: &Path, job: &str, xml: &[u8], on: bool) -> Queue {
     let queue = queue_at(server, path).await;
     if on {
         queue.enable_track_filter();
@@ -206,7 +200,7 @@ async fn import(
         "{:?}",
         history.fail_message
     );
-    (queue, history)
+    queue
 }
 
 /// The job folder's files, by name.
@@ -265,7 +259,7 @@ async fn many_subtitles_get_a_patch_that_survives_a_restart_and_goes_with_its_fi
         .unwrap();
     let path = temp_db();
     let job = "tf-patch";
-    let (queue, _) = import(&server, &path, job, &nzb(&[&clip, &srt]), true).await;
+    let queue = import(&server, &path, job, &nzb(&[&clip, &srt]), true).await;
     let db = queue.db().clone();
 
     let expected = Outcome::from(work_out(read_whole(&mkv.data)));
@@ -319,7 +313,7 @@ async fn many_subtitles_without_a_patch_warn_once_with_the_reason() {
     let server = LoopbackServer::start(clip.articles.clone()).await.unwrap();
     let path = temp_db();
     let job = "tf-uncued";
-    let (queue, _) = import(&server, &path, job, &nzb(&[&clip]), true).await;
+    let queue = import(&server, &path, job, &nzb(&[&clip]), true).await;
     let db = queue.db();
 
     let no = work_out(read_whole(&mkv.data)).unwrap_err();
@@ -346,7 +340,7 @@ async fn few_subtitles_get_no_patch_and_log_only_at_debug() {
     let server = LoopbackServer::start(clip.articles.clone()).await.unwrap();
     let path = temp_db();
     let job = "tf-few";
-    let (queue, _) = import(&server, &path, job, &nzb(&[&clip]), true).await;
+    let queue = import(&server, &path, job, &nzb(&[&clip]), true).await;
     let db = queue.db();
 
     let video = file(db, job, ".mkv").await;
@@ -372,7 +366,7 @@ async fn a_video_that_is_not_matroska_is_decided_from_bytes_already_held() {
 
     let path = temp_db();
     let before = server.body_commands();
-    let (queue, _) = import(&server, &path, "tf-mp4-off", &xml, false).await;
+    let queue = import(&server, &path, "tf-mp4-off", &xml, false).await;
     let off = server.body_commands() - before;
     let video = file(queue.db(), "tf-mp4-off", ".mp4").await;
     assert_eq!(stored(queue.db(), &video).await, None);
@@ -380,7 +374,7 @@ async fn a_video_that_is_not_matroska_is_decided_from_bytes_already_held() {
 
     let path = temp_db();
     let before = server.body_commands();
-    let (queue, _) = import(&server, &path, "tf-mp4", &xml, true).await;
+    let queue = import(&server, &path, "tf-mp4", &xml, true).await;
     assert_eq!(
         server.body_commands() - before,
         off,
@@ -408,7 +402,7 @@ async fn an_unreadable_matroska_file_stores_the_reader_s_reason() {
     let server = LoopbackServer::start(clip.articles.clone()).await.unwrap();
     let path = temp_db();
     let job = "tf-unreadable";
-    let (queue, _) = import(&server, &path, job, &nzb(&[&clip]), true).await;
+    let queue = import(&server, &path, job, &nzb(&[&clip]), true).await;
     let db = queue.db();
 
     let no = work_out(read_whole(&data)).unwrap_err();
@@ -447,7 +441,7 @@ async fn a_cues_article_missing_everywhere_stores_nothing_and_the_import_complet
     let server = LoopbackServer::start(served).await.unwrap();
     let path = temp_db();
     let job = "tf-missing";
-    let (queue, _) = import(&server, &path, job, &nzb(&[&clip]), true).await;
+    let queue = import(&server, &path, job, &nzb(&[&clip]), true).await;
     let db = queue.db();
 
     let video = file(db, job, ".mkv").await;
@@ -467,7 +461,7 @@ async fn with_the_flag_off_nothing_is_worked_out_or_logged() {
     let server = LoopbackServer::start(clip.articles.clone()).await.unwrap();
     let path = temp_db();
     let job = "tf-off";
-    let (queue, _) = import(&server, &path, job, &nzb(&[&clip]), false).await;
+    let queue = import(&server, &path, job, &nzb(&[&clip]), false).await;
     let db = queue.db();
 
     let video = file(db, job, ".mkv").await;

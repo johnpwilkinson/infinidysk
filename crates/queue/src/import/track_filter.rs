@@ -7,17 +7,12 @@
 
 use std::sync::Arc;
 
-use infinidysk_core::mkv::{self, Mkv, Reader, Step, TrackKind};
-use infinidysk_core::track_filter::{Outcome, SUBTITLE_THRESHOLD};
+use infinidysk_core::mkv::{self, Mkv, Reader, Step};
+use infinidysk_core::track_filter::{NoPatch, Outcome};
 use infinidysk_core::{ByteRange, media};
 
 use super::articles::join_all;
 use super::{Error, Job, Output, Volume, failed};
-
-/// The `EBML` element ID that starts every Matroska file.
-const EBML_ID: [u8; 4] = [0x1A, 0x45, 0xDF, 0xA3];
-/// Why a file whose first bytes are not [`EBML_ID`] gets no patch.
-const NO_EBML: &str = "no EBML header";
 
 /// Each output's outcome by output index: `None` for a file that is not video and for a
 /// video that could not be read.
@@ -46,13 +41,9 @@ async fn outcome(job: &Job, file: &Volume) -> Option<Outcome> {
             return None;
         }
     };
-    let many = read.as_ref().is_ok_and(|mkv| {
-        mkv.tracks
-            .iter()
-            .filter(|t| t.kind == TrackKind::Subtitle)
-            .count()
-            > SUBTITLE_THRESHOLD
-    });
+    // A file read whole that is not left alone for its few subtitle tracks has more than
+    // the threshold: a patch was wanted.
+    let parsed = read.is_ok();
     let result = infinidysk_core::track_filter::work_out(read);
     match &result {
         Ok(patch) => tracing::debug!(
@@ -62,7 +53,7 @@ async fn outcome(job: &Job, file: &Volume) -> Option<Outcome> {
             blocks = patch.blocks.len(),
             "track filter: surplus subtitle tracks hidden"
         ),
-        Err(no) if many => tracing::warn!(
+        Err(no) if parsed && !matches!(no, NoPatch::FewSubtitles { .. }) => tracing::warn!(
             target: "infinidysk_queue::import",
             file = %name,
             reason = %no,
@@ -81,10 +72,8 @@ async fn outcome(job: &Job, file: &Volume) -> Option<Outcome> {
 /// What the Matroska reader makes of `file`. The outer error is a read that failed, which
 /// says nothing about the file; the inner one is what the reader found wrong with it.
 async fn read(job: &Job, file: &Volume) -> Result<Result<Mkv, mkv::Error>, Error> {
-    // The first article is held by the job, so this costs no request.
-    if file.read(job, 0, 4).await? != EBML_ID {
-        return Ok(Err(mkv::Error::NotMatroska(NO_EBML)));
-    }
+    // The reader's first range is the EBML header, in the first article the job holds, so
+    // a file that is not Matroska costs no request.
     let mut reader = Reader::new(file.plain_size());
     let mut step = reader.next(0, &[]);
     let mut served: Option<ByteRange> = None;

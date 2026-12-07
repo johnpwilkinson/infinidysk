@@ -635,44 +635,7 @@ mod tests {
     }
 
     #[test]
-    fn track_filter_outcomes_round_trip_and_pin_their_header() {
-        use crate::track_filter::{Edit, HiddenBlock, Patch};
-        let outcomes = [
-            Outcome::Patch(Patch {
-                hidden: vec![4, 5, 9],
-                edits: vec![
-                    Edit {
-                        at: 310,
-                        bytes: vec![0xEC, 0x85, 0, 0, 0, 0],
-                    },
-                    Edit {
-                        at: 2_000_000,
-                        bytes: vec![0x1C, 0x53, 0xBB, 0x6B, 0x80, 0xEC, 0x80],
-                    },
-                ],
-                blocks: vec![HiddenBlock {
-                    track: 4,
-                    cluster_at: 1_000_000,
-                    relative: 77,
-                }],
-            }),
-            Outcome::NoPatch {
-                reason: "not a Matroska file: no EBML header".into(),
-            },
-        ];
-        for outcome in outcomes {
-            let bytes = encode_track_filter(&outcome).expect("encodes");
-            assert_eq!(
-                &bytes[..6],
-                b"IDB\x03\x01\x00",
-                "header layout is part of the format"
-            );
-            assert_eq!(decode_track_filter(&bytes).expect("decodes"), outcome);
-        }
-    }
-
-    #[test]
-    fn track_filter_v1_wire_bytes_are_pinned() {
+    fn track_filter_v1_header_and_wire_bytes_are_pinned() {
         use crate::track_filter::{Edit, HiddenBlock, Patch};
         let patch = Outcome::Patch(Patch {
             hidden: vec![5],
@@ -697,8 +660,14 @@ mod tests {
         for (outcome, payload) in [(patch, patch_payload), (no_patch, no_patch_payload)] {
             let bytes = encode(Kind::TrackFilter, 1, &payload).unwrap();
             assert_eq!(decode_track_filter(&bytes).unwrap(), outcome);
+            let written = encode_track_filter(&outcome).unwrap();
             assert_eq!(
-                Blob::parse(&encode_track_filter(&outcome).unwrap())
+                &written[..6],
+                b"IDB\x03\x01\x00",
+                "header layout is part of the format"
+            );
+            assert_eq!(
+                Blob::parse(&written)
                     .unwrap()
                     .expect(Kind::TrackFilter, usize::MAX)
                     .unwrap(),

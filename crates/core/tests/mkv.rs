@@ -866,3 +866,57 @@ fn a_cut_shown_by_the_first_cluster_header_is_truncated() {
     let (result, _) = read(&data[..data.len() - 20]);
     assert!(matches!(result, Err(Error::Truncated { .. })), "{result:?}");
 }
+
+#[test]
+fn frame_counts_come_from_every_tags_element() {
+    let seek_head = |tags_at: u64| {
+        el(
+            SEEK_HEAD,
+            &el(
+                SEEK,
+                &[
+                    el(SEEK_ID, &TAGS.to_be_bytes()),
+                    uint8_el(SEEK_POSITION, tags_at),
+                ]
+                .concat(),
+            ),
+        )
+    };
+    let tracks = el(
+        TRACKS,
+        &[entry(1, 101, 1), entry(2, 102, 17), entry(3, 103, 17)].concat(),
+    );
+    // Head Tags: one count and one descriptive tag.
+    let title = el(
+        TAG,
+        &[
+            el(TARGETS, &uint_el(TAG_TRACK_UID, 103)),
+            el(
+                SIMPLE_TAG,
+                &[str_el(TAG_NAME, "TITLE"), str_el(TAG_STRING, "made up")].concat(),
+            ),
+        ]
+        .concat(),
+    );
+    let head_tags = el(TAGS, &[frames_tag(&[102], "20"), title].concat());
+    let mut cluster_body = uint_el(TIMESTAMP, 0);
+    cluster_body.extend(el(
+        SIMPLE_BLOCK,
+        &[[0x81, 0, 0, 0x80].as_slice(), &[7; 40]].concat(),
+    ));
+    let cluster = el(CLUSTER, &cluster_body);
+    // The SeekHead indexes the second Tags, after the Cluster; it repeats 102's count.
+    let late_tags = el(
+        TAGS,
+        &[frames_tag(&[101], "10"), frames_tag(&[102], "21")].concat(),
+    );
+    let late_at = (seek_head(0).len() + tracks.len() + head_tags.len() + cluster.len()) as u64;
+
+    let mut data = ebml_header();
+    data.extend(el8(SEGMENT, (1 << 56) - 1)); // unknown size
+    for part in [seek_head(late_at), tracks, head_tags, cluster, late_tags] {
+        data.extend(part);
+    }
+    let (mkv, _) = read(&data);
+    assert_eq!(mkv.unwrap().frames, [(101, 10), (102, 20)].into());
+}

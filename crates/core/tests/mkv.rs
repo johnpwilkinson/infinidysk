@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use infinidysk_core::ByteRange;
-use infinidysk_core::mkv::{Error, Mkv, Reader, Step, Track, TrackKind};
+use infinidysk_core::mkv::{CuePoint, CuePosition, Error, Mkv, Reader, Step, Track, TrackKind};
 use infinidysk_testkit::mkv::{CLUSTER_HEADER, TRACK_AUDIO, TRACK_SUBTITLE, TRACK_VIDEO};
 use infinidysk_testkit::{Corpus, GeneratedMkv, MkvSpec, SubtitleSpec};
 
@@ -24,6 +24,25 @@ const SIMPLE_BLOCK: u32 = 0xA3;
 const BLOCK_GROUP: u32 = 0xA0;
 const BLOCK: u32 = 0xA1;
 const VOID: u8 = 0xEC;
+const EBML: u32 = 0x1A45_DFA3;
+const DOC_TYPE: u32 = 0x4282;
+const TRACK_UID: u32 = 0x73C5;
+const TRACK_TYPE: u32 = 0x83;
+const FLAG_DEFAULT: u32 = 0x88;
+const CODEC_ID: u32 = 0x86;
+const CUE_TIME: u32 = 0xB3;
+const CUE_CLUSTER_POSITION: u32 = 0xF1;
+const CUE_RELATIVE_POSITION: u32 = 0xF0;
+const TAGS: u32 = 0x1254_C367;
+const TAG: u32 = 0x7373;
+const TARGETS: u32 = 0x63C0;
+const TARGET_TYPE_VALUE: u32 = 0x68CA;
+const TAG_TRACK_UID: u32 = 0x63C5;
+const SIMPLE_TAG: u32 = 0x67C8;
+const TAG_NAME: u32 = 0x45A3;
+const TAG_STRING: u32 = 0x4487;
+const CLUSTER: u32 = 0x1F43_B675;
+const TIMESTAMP: u32 = 0xE7;
 
 /// Serves each range the reader asks for from `data`, and logs it.
 fn read(data: &[u8]) -> (Result<Mkv, Error>, Vec<ByteRange>) {
@@ -318,7 +337,12 @@ fn unknown_size_segment_ends_at_file_end() {
     let expected = read_ok(&small().generate()).0;
     assert_eq!(read_ok(&file).0, expected);
 
-    for cut in [file.cues.start + 20, file.clusters.start + 100] {
+    let tags = file.tags.clone().unwrap();
+    for cut in [
+        file.cues.start + 20,
+        file.clusters.start + 100,
+        tags.start + 20,
+    ] {
         let (result, _) = read(&file.data[..usize::try_from(cut).unwrap()]);
         assert!(
             matches!(result, Err(Error::Truncated { .. })),
@@ -420,20 +444,8 @@ fn missing_cue_track_is_corrupt() {
 #[test]
 fn seekhead_pointing_at_another_element_is_corrupt() {
     let mut file = small().generate();
-    let segment_data = find(&children(&file.data, 0, file.data.len()), SEGMENT).2;
-    let seek_head = find(&top(&file), SEEK_HEAD);
-    let cues_seek = children(&file.data, seek_head.2, seek_head.3)
-        .into_iter()
-        .filter(|c| c.0 == SEEK)
-        .find(|seek| {
-            let id = find(&children(&file.data, seek.2, seek.3), SEEK_ID);
-            file.data[id.2..id.3] == CUES.to_be_bytes()
-        })
-        .unwrap();
-    let position = find(
-        &children(&file.data, cues_seek.2, cues_seek.3),
-        SEEK_POSITION,
-    );
+    let segment_data = segment_data(&file);
+    let (_, position) = cues_seek(&file);
     let cluster = (file.clusters.start - segment_data as u64).to_be_bytes();
     file.data[position.2..position.3].copy_from_slice(&cluster);
     assert_corrupt(&file.data, "SeekHead points at a different element");
@@ -448,9 +460,9 @@ fn assert_corrupt(data: &[u8], expected: &str) {
 }
 
 #[test]
-fn byte_flips_in_head_and_cues_never_panic() {
+fn byte_flips_in_head_cues_and_tags_never_panic() {
     let file = small().generate();
-    for range in [&file.head, &file.cues] {
+    for range in [&file.head, &file.cues, file.tags.as_ref().unwrap()] {
         for at in range.clone() {
             let at = usize::try_from(at).unwrap();
             for flip in [0xFF, 0x01, 0x80] {
@@ -515,4 +527,308 @@ fn every_recorded_block_is_where_the_generator_says() {
             .count();
         assert_eq!(count as u64, track.frames);
     }
+}
+
+fn segment_data(file: &GeneratedMkv) -> usize {
+    find(&children(&file.data, 0, file.data.len()), SEGMENT).2
+}
+
+/// An element as (ID, start, data start, end).
+type El = (u32, usize, usize, usize);
+
+/// The `SeekID` and `SeekPosition` children of the first `SeekHead`'s Cues entry.
+fn cues_seek(file: &GeneratedMkv) -> (El, El) {
+    let seek_head = find(&top(file), SEEK_HEAD);
+    children(&file.data, seek_head.2, seek_head.3)
+        .into_iter()
+        .filter(|c| c.0 == SEEK)
+        .map(|seek| {
+            let fields = children(&file.data, seek.2, seek.3);
+            (find(&fields, SEEK_ID), find(&fields, SEEK_POSITION))
+        })
+        .find(|(id, _)| file.data[id.2..id.3] == CUES.to_be_bytes())
+        .unwrap()
+}
+
+/// Sets the Segment's 8-byte size so the Segment runs to the end of `data`.
+fn segment_to_end(data: &mut [u8], segment_data: usize) {
+    let size = (data.len() - segment_data) as u64 | (1 << 56);
+    data[segment_data - 8..segment_data].copy_from_slice(&size.to_be_bytes());
+}
+
+// A test-local EBML writer for hand-built files.
+
+fn el(id: u32, body: &[u8]) -> Vec<u8> {
+    let skip = (id.leading_zeros() / 8) as usize;
+    let mut out = id.to_be_bytes()[skip..].to_vec();
+    let len = body.len() as u64;
+    if len < 127 {
+        out.push(0x80 | u8::try_from(len).unwrap());
+    } else {
+        out.extend_from_slice(&(len | (1 << 56)).to_be_bytes());
+    }
+    out.extend_from_slice(body);
+    out
+}
+
+fn el8(id: u32, size: u64) -> Vec<u8> {
+    let mut out = id.to_be_bytes().to_vec();
+    out.extend_from_slice(&(size | (1 << 56)).to_be_bytes());
+    out
+}
+
+fn uint_el(id: u32, value: u64) -> Vec<u8> {
+    let skip = ((value.leading_zeros() / 8) as usize).min(7);
+    el(id, &value.to_be_bytes()[skip..])
+}
+
+fn uint8_el(id: u32, value: u64) -> Vec<u8> {
+    el(id, &value.to_be_bytes())
+}
+
+fn str_el(id: u32, value: &str) -> Vec<u8> {
+    el(id, value.as_bytes())
+}
+
+fn ebml_header() -> Vec<u8> {
+    el(EBML, &str_el(DOC_TYPE, "matroska"))
+}
+
+fn entry(number: u64, uid: u64, track_type: u64) -> Vec<u8> {
+    el(
+        TRACK_ENTRY,
+        &[
+            uint_el(TRACK_NUMBER, number),
+            uint_el(TRACK_UID, uid),
+            uint_el(TRACK_TYPE, track_type),
+            str_el(CODEC_ID, "S_TEXT/UTF8"),
+        ]
+        .concat(),
+    )
+}
+
+/// A Tag targeting `uids` with one `NUMBER_OF_FRAMES` value.
+fn frames_tag(uids: &[u64], value: &str) -> Vec<u8> {
+    let mut targets = uint_el(TARGET_TYPE_VALUE, 50);
+    for &uid in uids {
+        targets.extend(uint_el(TAG_TRACK_UID, uid));
+    }
+    el(
+        TAG,
+        &[
+            el(TARGETS, &targets),
+            el(
+                SIMPLE_TAG,
+                &[
+                    str_el(TAG_NAME, "NUMBER_OF_FRAMES"),
+                    str_el(TAG_STRING, value),
+                ]
+                .concat(),
+            ),
+        ]
+        .concat(),
+    )
+}
+
+#[test]
+fn empty_flag_default_reads_as_its_default() {
+    let mut file = small().generate();
+    let tracks = find(&top(&file), TRACKS);
+    let entries: Vec<_> = children(&file.data, tracks.2, tracks.3)
+        .into_iter()
+        .filter(|c| c.0 == TRACK_ENTRY)
+        .collect();
+    // Track 5: a subtitle written with FlagDefault 0.
+    let entry = entries[4];
+    let flag = find(&children(&file.data, entry.2, entry.3), FLAG_DEFAULT);
+    assert_eq!(file.data[flag.1..flag.3], [0x88, 0x81, 0x00]);
+    // The same 3 bytes, now an empty FlagDefault with a 2-byte size.
+    file.data[flag.1..flag.3].copy_from_slice(&[0x88, 0x40, 0x00]);
+
+    let mut expected = read_ok(&small().generate()).0;
+    assert!(!expected.tracks[4].default);
+    expected.tracks[4].default = true;
+    assert_eq!(read_ok(&file).0, expected);
+}
+
+#[test]
+fn seekhead_listed_by_another_seekhead_is_followed() {
+    let mut file = small().generate();
+    let expected = read_ok(&file).0;
+    let segment_data = segment_data(&file);
+    let (id, position) = cues_seek(&file);
+    let cues_at = file.cues.start - segment_data as u64;
+    let second_at = file.data.len() - segment_data;
+
+    file.data[id.2..id.3].copy_from_slice(&SEEK_HEAD.to_be_bytes());
+    file.data[position.2..position.3].copy_from_slice(&(second_at as u64).to_be_bytes());
+    let seek = [
+        el(SEEK_ID, &CUES.to_be_bytes()),
+        uint8_el(SEEK_POSITION, cues_at),
+    ]
+    .concat();
+    file.data.extend(el(SEEK_HEAD, &el(SEEK, &seek)));
+    segment_to_end(&mut file.data, segment_data);
+
+    assert_eq!(read_ok(&file).0, expected);
+}
+
+#[test]
+fn seekhead_listing_itself_is_read_once() {
+    let mut file = small().generate();
+    let segment_data = segment_data(&file);
+    assert_eq!(top(&file)[0].0, SEEK_HEAD);
+    assert_eq!(top(&file)[0].1, segment_data);
+    let (id, position) = cues_seek(&file);
+    file.data[id.2..id.3].copy_from_slice(&SEEK_HEAD.to_be_bytes());
+    file.data[position.2..position.3].copy_from_slice(&0u64.to_be_bytes());
+
+    let (mkv, log) = read(&file.data);
+    let mkv = mkv.unwrap();
+    assert_eq!(mkv.cues, None);
+    let mut unique = log.clone();
+    unique.sort_unstable_by_key(|r| (r.start, r.end));
+    unique.dedup();
+    assert_eq!(
+        unique.len(),
+        log.len(),
+        "a range was asked for twice: {log:?}"
+    );
+}
+
+#[test]
+fn no_seekhead_reads_tracks_only() {
+    let mut file = small().generate();
+    let seek_head = find(&top(&file), SEEK_HEAD);
+    let len = seek_head.3 - seek_head.1;
+    assert!((3..127).contains(&len));
+    let mut void = vec![VOID, 0x80 | u8::try_from(len - 2).unwrap()];
+    void.resize(len, 0);
+    file.data[seek_head.1..seek_head.3].copy_from_slice(&void);
+
+    let mkv = read(&file.data).0.unwrap();
+    assert_eq!(mkv.tracks, expected_tracks(&file));
+    assert_eq!(mkv.cues, None);
+    assert!(mkv.frames.is_empty());
+}
+
+#[test]
+fn walk_reads_cues_and_tags_before_the_first_cluster() {
+    let tracks = el(
+        TRACKS,
+        &[entry(1, 101, 1), entry(2, 102, 17), entry(3, 103, 17)].concat(),
+    );
+    let tags = el(
+        TAGS,
+        &[
+            frames_tag(&[], "999"),
+            frames_tag(&[0], "998"),
+            frames_tag(&[101, 102], "997"),
+            frames_tag(&[101], "10"),
+            frames_tag(&[101], "11"),
+            frames_tag(&[102], "many"),
+            frames_tag(&[103], "30"),
+        ]
+        .concat(),
+    );
+    // CueClusterPosition is 8 bytes wide, so the Cues length does not depend on it.
+    let cues = |cluster: u64| {
+        el(
+            CUES,
+            &el(
+                CUE_POINT,
+                &[
+                    uint_el(CUE_TIME, 0),
+                    el(
+                        CUE_TRACK_POSITIONS,
+                        &[
+                            uint_el(CUE_TRACK, 1),
+                            uint8_el(CUE_CLUSTER_POSITION, cluster),
+                            uint_el(CUE_RELATIVE_POSITION, 3),
+                        ]
+                        .concat(),
+                    ),
+                ]
+                .concat(),
+            ),
+        )
+    };
+    let cluster_rel = (tracks.len() + cues(0).len() + tags.len()) as u64;
+    let mut cluster_body = uint_el(TIMESTAMP, 0);
+    cluster_body.extend(el(
+        SIMPLE_BLOCK,
+        &[[0x81, 0, 0, 0x80].as_slice(), &[7; 90]].concat(),
+    ));
+    let segment = [
+        tracks,
+        cues(cluster_rel),
+        tags,
+        el8(CLUSTER, cluster_body.len() as u64),
+        cluster_body,
+    ]
+    .concat();
+    let mut data = ebml_header();
+    let segment_data = data.len() as u64 + 12;
+    data.extend(el8(SEGMENT, segment.len() as u64));
+    data.extend(segment);
+    let cluster_at = segment_data + cluster_rel;
+
+    let (mkv, log) = read(&data);
+    let mkv = mkv.unwrap();
+    assert_eq!(mkv.tracks.len(), 3);
+    assert_eq!(
+        mkv.cues,
+        Some(vec![CuePoint {
+            time: 0,
+            positions: vec![CuePosition {
+                track: 1,
+                cluster_at,
+                relative: Some(3),
+            }],
+        }])
+    );
+    assert_eq!(mkv.frames, [(101, 10), (103, 30)].into());
+    assert!(
+        log.iter().all(|r| r.end <= cluster_at + CLUSTER_HEADER),
+        "{log:?} reaches past the Cluster header at {cluster_at}"
+    );
+}
+
+#[test]
+fn body_over_the_read_cap_is_refused() {
+    let mut head = ebml_header();
+    head.extend(el8(SEGMENT, (1 << 56) - 1)); // unknown size
+    head.extend(el(TRACKS, &entry(1, 101, 1)));
+    head.extend(el8(CUES, 100_000_000));
+
+    let mut reader = Reader::new(5_000_000_000);
+    let (mut at, mut buf) = (0, Vec::new());
+    let result = loop {
+        match reader.next(at, &buf) {
+            Ok(Step::Need(range)) => {
+                assert!(range.len() <= 64_000_000, "{range:?}");
+                at = range.start;
+                buf = (range.start..range.end)
+                    .map(|i| {
+                        usize::try_from(i)
+                            .ok()
+                            .and_then(|i| head.get(i))
+                            .copied()
+                            .unwrap_or(0)
+                    })
+                    .collect();
+            }
+            other => break other,
+        }
+    };
+    assert!(
+        matches!(
+            result,
+            Err(Error::Corrupt {
+                reason: "element body over the 64 MB read cap",
+                ..
+            })
+        ),
+        "{result:?}"
+    );
 }

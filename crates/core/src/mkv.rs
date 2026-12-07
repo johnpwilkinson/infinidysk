@@ -5,8 +5,8 @@
 //! It asks for byte ranges with [`Step::Need`], and the caller passes them back to
 //! [`Reader::next`]. It reads the `EBML` header, the Segment header, the top-level element
 //! headers up to the first Cluster, and the bodies of `SeekHead`, Tracks, Tags and Cues.
-//! It never reads a Cluster body, so a file whose Cues sit after its clusters costs a few
-//! kilobytes, not the whole file.
+//! It never reads a Cluster body, so a read costs the head plus the Tags and Cues bodies,
+//! wherever they sit, and never the clusters.
 //!
 //! The reader reports what the file says. It decides nothing about the tracks.
 
@@ -224,7 +224,9 @@ impl Reader {
     }
 
     /// Continues reading using `buf`, which holds file bytes starting at `at`. A buffer
-    /// that does not cover the range asked for gets the same [`Step::Need`] back.
+    /// that does not cover the range asked for gets the same [`Step::Need`] back. A buffer
+    /// that covers more than that range is used for the steps after it too, so a caller
+    /// may read ahead in one fetch.
     pub fn next(&mut self, at: u64, buf: &[u8]) -> Result<Step, Error> {
         let step = self.run(at, buf);
         if step.is_err() {
@@ -679,7 +681,8 @@ fn track(entry: &Child<'_>) -> Result<Track, Error> {
             TRACK_NUMBER => number = Some(child.uint()?),
             TRACK_UID => uid = Some(child.uint()?),
             TRACK_TYPE => kind = Some(TrackKind::from_type(child.uint()?)),
-            FLAG_DEFAULT => default = child.uint()? != 0,
+            // An empty element takes its default value, and FlagDefault's is 1.
+            FLAG_DEFAULT => default = child.body.is_empty() || child.uint()? != 0,
             FLAG_FORCED => forced = child.uint()? != 0,
             CODEC_ID => codec = child.string(),
             LANGUAGE => language = Some(child.string()),

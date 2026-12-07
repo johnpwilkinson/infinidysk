@@ -1525,6 +1525,7 @@ name = "infinidysk-core"
 version = "0.0.0"
 dependencies = [
  "aes",
+ "infinidysk-testkit",
  "postcard",
  "serde",
  "thiserror 2.0.21",

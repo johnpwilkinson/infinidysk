@@ -754,21 +754,17 @@ async fn check_client_levels(
     (server, Arc::new(client))
 }
 
-/// An import on `client` counting its requests in `progress`.
-fn check_job(client: &Arc<Client>, progress: &Arc<Progress>) -> Arc<Job> {
-    Arc::new(Job {
-        client: Arc::clone(client),
-        source: None,
-        repair: false,
-        requests: Semaphore::new(CONCURRENCY),
-        progress: Arc::clone(progress),
-        blocklist: Vec::new(),
-        bodies: Mutex::default(),
-        password: None,
-        keys: Mutex::default(),
-        waits: Mutex::default(),
-        inspection: None,
-    })
+/// An import on `client`.
+fn check_job(client: &Arc<Client>) -> Arc<Job> {
+    job(
+        client,
+        &Rules::default(),
+        None,
+        Arc::default(),
+        None,
+        None,
+        false,
+    )
 }
 
 /// The message-ids of an output posted as `count` articles named after `prefix`.
@@ -863,7 +859,7 @@ async fn a_full_check_keeps_as_many_stats_in_flight_as_the_first_level_has_conne
             &posted_ids("v", count),
         )
         .await;
-        let job = check_job(&client, &Arc::new(Progress::default()));
+        let job = check_job(&client);
         let seen = checks_in_flight(vec![(
             Arc::clone(&job),
             vec![posted("media.mkv", "v", count)],
@@ -886,7 +882,7 @@ async fn a_full_check_is_as_wide_as_every_provider_of_the_first_level() {
         &posted_ids("v", 64),
     )
     .await;
-    let job = check_job(&client, &Arc::new(Progress::default()));
+    let job = check_job(&client);
     let seen = checks_in_flight(vec![(job, vec![posted("media.mkv", "v", 64)])]).await;
     assert_eq!(seen.peak, 8);
     assert!(
@@ -904,10 +900,7 @@ async fn two_full_checks_on_one_client_share_its_width() {
         .into_iter()
         .map(|prefix| {
             let output = posted(&format!("{prefix}.mkv"), prefix, 64);
-            (
-                check_job(&client, &Arc::new(Progress::default())),
-                vec![output],
-            )
+            (check_job(&client), vec![output])
         })
         .collect();
     let seen = checks_in_flight(runs).await;
@@ -938,13 +931,13 @@ async fn a_full_check_keeps_present_files_and_drops_a_sidecar_missing_everywhere
         &[posted_ids("v", 40), posted_ids("s", 10)].concat(),
     )
     .await;
-    let job = check_job(&client, &Arc::new(Progress::default()));
+    let job = check_job(&client);
     let outputs = || vec![posted("media.mkv", "v", 40), posted("media.srt", "s", 10)];
     let kept = check_articles(&job, outputs(), 100).await.unwrap();
     assert_eq!(kept.len(), 2);
 
     let (_server, client) = check_client(4, Duration::ZERO, &posted_ids("v", 40)).await;
-    let job = check_job(&client, &Arc::new(Progress::default()));
+    let job = check_job(&client);
     let kept = check_articles(&job, outputs(), 100).await.unwrap();
     let names: Vec<_> = kept.iter().map(|o| o.path.join("/")).collect();
     assert_eq!(names, ["media.mkv"]);
@@ -953,7 +946,7 @@ async fn a_full_check_keeps_present_files_and_drops_a_sidecar_missing_everywhere
 #[tokio::test]
 async fn a_full_check_fails_at_the_first_missing_video_segment() {
     let (_server, client) = check_client(4, Duration::ZERO, &[]).await;
-    let job = check_job(&client, &Arc::new(Progress::default()));
+    let job = check_job(&client);
 
     let error = check_articles(&job, vec![posted("media.mkv", "missing", 200)], 100)
         .await

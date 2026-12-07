@@ -561,9 +561,7 @@ impl Job {
         (slot, probe)
     }
 
-    /// Takes a slot of the article check in place of a request slot, traced like
-    /// [`Job::slot`]. Every import on the client shares these slots; there are as many as
-    /// the first priority level's connections.
+    /// Takes a [`Client::check_slot`] in place of a request slot, traced like [`Job::slot`].
     async fn check_slot(&self) -> (infinidysk_nntp::CheckSlot, Probe) {
         let probe = self.probe();
         let slot = self.client.check_slot().await;

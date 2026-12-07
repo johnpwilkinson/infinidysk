@@ -145,18 +145,17 @@ fn segment_keys(meta: &FileMeta, source: Option<(BlobId, i64)>) -> Result<Vec<Ch
 /// Which of `probes`, indices into `ids`, are missing on every provider. Returns at the
 /// first miss in `fatal`, which fails the import whatever the other probes find.
 ///
-/// Each STAT holds one of the client's check slots. There are as many as the first
-/// priority level's connections, shared by every import, and one check alone fills them.
-/// The check reads that width once, when it starts: it keeps that buffer if the providers
-/// change while it runs. Omitted probes read the local repair store, not a provider, so
-/// they take no check slot.
+/// Each STAT holds one of the client's [check slots](infinidysk_nntp::Client::check_slot),
+/// and one check alone fills them. The check reads their width once, when it starts: it
+/// keeps that buffer if the providers change while it runs. Omitted probes read the local
+/// repair store, not a provider, so they take no check slot.
 async fn stat_all(
     job: &Arc<Job>,
     ids: &[Checked<'_>],
     probes: &[usize],
     fatal: &[bool],
 ) -> Result<HashSet<usize>, Error> {
-    let width = job.client.max_connections().max(1);
+    let width = job.client.check_width();
     // Owned indices: a closure over `&usize` makes the spawned import future fail `Send`.
     let mut pending = stream::iter(probes.iter().copied().enumerate().map(
         |(position, index)| async move {

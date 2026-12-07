@@ -68,10 +68,14 @@ pub struct Client {
     /// Download budgets a [`Client::replace`] swapped out. Requests admitted under them can
     /// still hold their slots, which the current budget does not count.
     retired: Mutex<Vec<Weak<Downloads>>>,
-    /// Import article checks' slots, shared by every import on this client: the width
-    /// they were sized at, and the semaphore. [`Client::replace`] swaps in a new one when
-    /// the first level's width changes.
-    checks: Mutex<(usize, Arc<tokio::sync::Semaphore>)>,
+    /// Import article checks' slots; see [`Client::check_slot`].
+    checks: Mutex<Checks>,
+}
+
+/// The check slots and the width they were sized at.
+struct Checks {
+    width: usize,
+    slots: Arc<tokio::sync::Semaphore>,
 }
 
 /// One of the import article checks' slots; see [`Client::check_slot`]. Dropping it
@@ -145,7 +149,10 @@ impl Client {
             preempt: Arc::default(),
             admitted: Arc::default(),
             retired: Mutex::default(),
-            checks: Mutex::new((0, Arc::new(tokio::sync::Semaphore::new(0)))),
+            checks: Mutex::new(Checks {
+                width: 0,
+                slots: Arc::new(tokio::sync::Semaphore::new(0)),
+            }),
         };
         client.replace(providers);
         client
@@ -224,15 +231,13 @@ impl Client {
     fn resize_checks(&self) {
         let mut checks = self.checks.lock().unwrap_or_else(PoisonError::into_inner);
         let width = max_connections(&self.snapshot()).max(1);
-        if checks.0 == width {
-            return;
+        if checks.width != width {
+            checks.slots.close();
+            *checks = Checks {
+                width,
+                slots: Arc::new(tokio::sync::Semaphore::new(width)),
+            };
         }
-        let old = std::mem::replace(
-            &mut *checks,
-            (width, Arc::new(tokio::sync::Semaphore::new(width))),
-        );
-        drop(checks);
-        old.1.close();
     }
 
     /// Sets the [`BodySink`]; only the first call takes effect.
@@ -435,13 +440,28 @@ impl Client {
         max_connections(&self.snapshot())
     }
 
+    /// How many [`check_slot`](Self::check_slot)s there are.
+    #[must_use]
+    pub fn check_width(&self) -> usize {
+        self.checks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .width
+    }
+
     /// A slot for one import article-check request. Every import on this client shares
     /// one width: [`max_connections`](Self::max_connections), at least one, as of the
     /// last [`replace`](Self::replace). Slots go to waiters in the order they asked, so
     /// one check refilling its own requests does not starve another's.
     pub async fn check_slot(&self) -> CheckSlot {
         loop {
-            let slots = Arc::clone(&self.checks.lock().unwrap_or_else(PoisonError::into_inner).1);
+            let slots = Arc::clone(
+                &self
+                    .checks
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .slots,
+            );
             // Closed only by a resize; the loop then waits on the new semaphore.
             if let Ok(permit) = slots.acquire_owned().await {
                 return CheckSlot { _permit: permit };

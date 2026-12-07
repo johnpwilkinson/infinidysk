@@ -692,53 +692,98 @@ async fn omitted_import_checks_and_member_reads_keep_distinct_posted_identities(
     ));
 }
 
-#[tokio::test]
-async fn a_full_check_fails_at_the_first_missing_video_segment() {
-    use infinidysk_nntp::{Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
-    use infinidysk_testkit::LoopbackServer;
+/// A client whose one provider, a loopback server holding `present` and answering each
+/// STAT after `delay`, allows `connections`.
+async fn check_client(
+    connections: usize,
+    delay: Duration,
+    present: &[String],
+) -> (infinidysk_testkit::LoopbackServer, Arc<Client>) {
+    check_client_levels(&[(0, connections)], delay, present).await
+}
 
-    let server = LoopbackServer::start(Vec::new()).await.unwrap();
-    let endpoint = Endpoint::new(
-        "127.0.0.1",
-        server.addr().port(),
-        TlsMode::Plain,
-        None,
-        Duration::from_secs(5),
-    )
-    .unwrap();
-    let config = PoolConfig {
-        max_connections: 4,
-        pipeline_depth: 4,
-        idle_timeout: Duration::from_secs(5),
-        min_connections: 0,
-    };
-    let client = Client::new([Provider {
-        pool: Pool::new(endpoint, config, Downloads::new(32)).unwrap(),
-        key: "test".to_owned(),
-        name: String::new(),
-        priority: 0,
-        backbone: None,
-    }]);
-    let job = Arc::new(Job {
-        client: Arc::new(client),
-        source: None,
-        repair: false,
-        requests: Semaphore::new(CONCURRENCY),
-        progress: Arc::new(Progress::default()),
-        blocklist: Vec::new(),
-        bodies: Mutex::default(),
-        password: None,
-        keys: Mutex::default(),
-        waits: Mutex::default(),
-        inspection: None,
+/// [`check_client`] with one provider per `(priority, connections)` of `providers`, all
+/// on the one loopback server.
+async fn check_client_levels(
+    providers: &[(u32, usize)],
+    delay: Duration,
+    present: &[String],
+) -> (infinidysk_testkit::LoopbackServer, Arc<Client>) {
+    use infinidysk_nntp::{Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
+    use infinidysk_testkit::{Article, Impairment, LoopbackServer};
+
+    let articles = present.iter().map(|id| Article {
+        message_id: id.clone(),
+        wire: b".\r\n".to_vec(),
     });
-    let output = Output {
-        path: vec!["media.mkv".to_owned()],
+    let impairment = Impairment {
+        response_delay: delay,
+        ..Impairment::default()
+    };
+    let server = LoopbackServer::start_impaired(articles, impairment)
+        .await
+        .unwrap();
+    let downloads = Downloads::new(64);
+    let providers = providers
+        .iter()
+        .enumerate()
+        .map(|(i, &(priority, connections))| {
+            let endpoint = Endpoint::new(
+                "127.0.0.1",
+                server.addr().port(),
+                TlsMode::Plain,
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            let config = PoolConfig {
+                max_connections: connections,
+                pipeline_depth: 4,
+                idle_timeout: Duration::from_secs(5),
+                min_connections: 0,
+            };
+            Provider {
+                pool: Pool::new(endpoint, config, Arc::clone(&downloads)).unwrap(),
+                key: format!("test-{i}"),
+                name: String::new(),
+                priority,
+                backbone: None,
+            }
+        });
+    let client = Client::new(providers.collect::<Vec<_>>());
+    (server, Arc::new(client))
+}
+
+/// An import on `client`.
+fn check_job(client: &Arc<Client>) -> Arc<Job> {
+    job(
+        client,
+        &Rules::default(),
+        None,
+        Arc::default(),
+        None,
+        None,
+        false,
+    )
+}
+
+/// The message-ids of an output posted as `count` articles named after `prefix`.
+fn posted_ids(prefix: &str, count: usize) -> Vec<String> {
+    (0..count)
+        .map(|i| format!("{prefix}-{i}@loopback"))
+        .collect()
+}
+
+/// An output `name` posted as `count` articles named after `prefix`.
+fn posted(name: &str, prefix: &str, count: usize) -> Output {
+    Output {
+        path: vec![name.to_owned()],
         meta: FileMeta::Nzb(NzbFile {
             segments: Segments {
-                items: (0..200)
-                    .map(|index| Segment {
-                        id: format!("missing-{index}@loopback"),
+                items: posted_ids(prefix, count)
+                    .into_iter()
+                    .map(|id| Segment {
+                        id,
                         size: 1000,
                         ..Segment::default()
                     })
@@ -749,13 +794,167 @@ async fn a_full_check_fails_at_the_first_missing_video_segment() {
             proof: None,
         }),
         origin: POSTED,
-    };
+    }
+}
 
-    let error = check_articles(&job, vec![output], 100).await.unwrap_err();
+/// STATs `job` has issued and not yet seen answered.
+fn in_flight(job: &Job) -> u64 {
+    // Issued before answered: a request answered in between is not counted twice.
+    let issued = job.progress.issued.load(Ordering::SeqCst);
+    issued.saturating_sub(job.progress.answered())
+}
+
+/// What [`checks_in_flight`] saw.
+struct Seen {
+    /// Most STATs in flight across every check at one sampled instant.
+    peak: u64,
+    /// By check: the other checks' answers at the first sample where this one had an
+    /// answer. A check starved until another's end sees nearly all of the other's answers.
+    others_answered: Vec<Option<u64>>,
+    results: Vec<Result<Vec<Output>, Error>>,
+}
+
+/// Runs a full check of each of `runs` at once, sampling their requests in flight every
+/// millisecond. On the current-thread test runtime no check runs between the reads of one
+/// sample.
+async fn checks_in_flight(runs: Vec<(Arc<Job>, Vec<Output>)>) -> Seen {
+    let jobs: Vec<_> = runs.iter().map(|(job, _)| Arc::clone(job)).collect();
+    let checks: Vec<_> = runs
+        .into_iter()
+        .map(|(job, outputs)| tokio::spawn(async move { check_articles(&job, outputs, 100).await }))
+        .collect();
+    let mut peak = 0;
+    let mut others_answered = vec![None; jobs.len()];
+    while !checks.iter().all(tokio::task::JoinHandle::is_finished) {
+        let each: Vec<_> = jobs.iter().map(|job| in_flight(job)).collect();
+        peak = peak.max(each.iter().sum());
+        let answered: Vec<_> = jobs.iter().map(|job| job.progress.answered()).collect();
+        let total: u64 = answered.iter().sum();
+        for (seen, &own) in others_answered.iter_mut().zip(&answered) {
+            if seen.is_none() && own > 0 {
+                *seen = Some(total - own);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let mut results = Vec::new();
+    for check in checks {
+        results.push(check.await.unwrap());
+    }
+    Seen {
+        peak,
+        others_answered,
+        results,
+    }
+}
+
+#[tokio::test]
+async fn a_full_check_keeps_as_many_stats_in_flight_as_the_first_level_has_connections() {
+    // Wider and narrower than the 16 slots each import has for its other steps.
+    for connections in [32, 4] {
+        let count = 8 * connections;
+        let (_server, client) = check_client(
+            connections,
+            Duration::from_millis(50),
+            &posted_ids("v", count),
+        )
+        .await;
+        let job = check_job(&client);
+        let seen = checks_in_flight(vec![(
+            Arc::clone(&job),
+            vec![posted("media.mkv", "v", count)],
+        )])
+        .await;
+        assert_eq!(seen.peak, connections as u64, "{connections} connections");
+        let [Ok(kept)] = &seen.results[..] else {
+            panic!("{connections} connections: {:?}", seen.results)
+        };
+        assert_eq!(kept.len(), 1);
+        assert_eq!(job.progress.issued.load(Ordering::SeqCst), count as u64);
+    }
+}
+
+#[tokio::test]
+async fn a_full_check_is_as_wide_as_every_provider_of_the_first_level() {
+    let (_server, client) = check_client_levels(
+        &[(0, 3), (0, 5), (1, 16)],
+        Duration::from_millis(50),
+        &posted_ids("v", 64),
+    )
+    .await;
+    let job = check_job(&client);
+    let seen = checks_in_flight(vec![(job, vec![posted("media.mkv", "v", 64)])]).await;
+    assert_eq!(seen.peak, 8);
+    assert!(
+        matches!(&seen.results[..], [Ok(kept)] if kept.len() == 1),
+        "{:?}",
+        seen.results
+    );
+}
+
+#[tokio::test]
+async fn two_full_checks_on_one_client_share_its_width() {
+    let ids = [posted_ids("a", 64), posted_ids("b", 64)].concat();
+    let (_server, client) = check_client(8, Duration::from_millis(50), &ids).await;
+    let runs = ["a", "b"]
+        .into_iter()
+        .map(|prefix| {
+            let output = posted(&format!("{prefix}.mkv"), prefix, 64);
+            (check_job(&client), vec![output])
+        })
+        .collect();
+    let seen = checks_in_flight(runs).await;
+    assert_eq!(seen.peak, 8);
+    // Each check got its first answer while the other still had more than half its 64
+    // probes unanswered: a freed slot goes to the waiting check, not back to the refill.
+    assert!(
+        seen.others_answered
+            .iter()
+            .all(|n| n.is_some_and(|n| n < 32)),
+        "{:?}",
+        seen.others_answered
+    );
+    assert!(
+        seen.results
+            .iter()
+            .all(|r| r.as_ref().is_ok_and(|k| k.len() == 1)),
+        "{:?}",
+        seen.results
+    );
+}
+
+#[tokio::test]
+async fn a_full_check_keeps_present_files_and_drops_a_sidecar_missing_everywhere() {
+    let (_server, client) = check_client(
+        4,
+        Duration::ZERO,
+        &[posted_ids("v", 40), posted_ids("s", 10)].concat(),
+    )
+    .await;
+    let job = check_job(&client);
+    let outputs = || vec![posted("media.mkv", "v", 40), posted("media.srt", "s", 10)];
+    let kept = check_articles(&job, outputs(), 100).await.unwrap();
+    assert_eq!(kept.len(), 2);
+
+    let (_server, client) = check_client(4, Duration::ZERO, &posted_ids("v", 40)).await;
+    let job = check_job(&client);
+    let kept = check_articles(&job, outputs(), 100).await.unwrap();
+    let names: Vec<_> = kept.iter().map(|o| o.path.join("/")).collect();
+    assert_eq!(names, ["media.mkv"]);
+}
+
+#[tokio::test]
+async fn a_full_check_fails_at_the_first_missing_video_segment() {
+    let (_server, client) = check_client(4, Duration::ZERO, &[]).await;
+    let job = check_job(&client);
+
+    let error = check_articles(&job, vec![posted("media.mkv", "missing", 200)], 100)
+        .await
+        .unwrap_err();
     assert!(matches!(&error, Error::Missing(_)), "{error}");
     assert_eq!(error.to_string(), missing("media.mkv").to_string());
     let issued = job.progress.issued.load(Ordering::Relaxed);
-    assert!(issued > 0 && issued <= CONCURRENCY as u64, "{issued}");
+    assert!(issued > 0 && issued <= 4, "{issued}");
 }
 
 #[tokio::test]

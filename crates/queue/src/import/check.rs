@@ -11,7 +11,7 @@ use infinidysk_nntp::Articles;
 
 use super::articles::{join_all, stat};
 use super::progress::Step;
-use super::{CONCURRENCY, Error, Job, Output, Verifier, Volume, failed, missing};
+use super::{Error, Job, Output, Verifier, Volume, failed, missing};
 
 /// STATs a sample of the outputs' segments; after a confirmed miss outside media, samples
 /// every output as well. An output with a miss is dropped, or fails the import when it is
@@ -144,12 +144,18 @@ fn segment_keys(meta: &FileMeta, source: Option<(BlobId, i64)>) -> Result<Vec<Ch
 
 /// Which of `probes`, indices into `ids`, are missing on every provider. Returns at the
 /// first miss in `fatal`, which fails the import whatever the other probes find.
+///
+/// Each STAT holds one of the client's [check slots](infinidysk_nntp::Client::check_slot),
+/// and one check alone fills them. The check reads their width once, when it starts: it
+/// keeps that buffer if the providers change while it runs. Omitted probes read the local
+/// repair store, not a provider, so they take no check slot.
 async fn stat_all(
     job: &Arc<Job>,
     ids: &[Checked<'_>],
     probes: &[usize],
     fatal: &[bool],
 ) -> Result<HashSet<usize>, Error> {
+    let width = job.client.check_width();
     // Owned indices: a closure over `&usize` makes the spawned import future fail `Send`.
     let mut pending = stream::iter(probes.iter().copied().enumerate().map(
         |(position, index)| async move {
@@ -164,7 +170,7 @@ async fn stat_all(
             (position, index, found)
         },
     ))
-    .buffer_unordered(CONCURRENCY);
+    .buffer_unordered(width);
     let mut missed = HashSet::new();
     let mut inconclusive: Option<(usize, Error)> = None;
     while let Some((position, index, found)) = pending.next().await {

@@ -50,7 +50,11 @@ pub use inspect::{
 };
 pub use progress::{Progress, Snapshot, Step};
 
-/// Requests in flight per import, across all its steps.
+/// Requests in flight per import, across its steps.
+///
+/// The article check's STATs take [`Client::check_slot`]s instead: their width is the
+/// sum of the first priority level's connections, shared by every import on the client.
+/// The check's omitted probes (local repair reads) still take these request slots.
 const CONCURRENCY: usize = 16;
 /// Futures one [`join_all`] runs at once: enough to keep every request slot busy.
 const WINDOW: usize = 4 * CONCURRENCY;
@@ -483,7 +487,8 @@ struct Job {
     password: Option<String>,
     /// Keys derived from `password`, once per KDF: volumes of a set share one salt.
     keys: Mutex<HashMap<Kdf, Arc<tokio::sync::OnceCell<Derived>>>>,
-    /// Request time by what it waited on; `budget` is a slot of [`CONCURRENCY`].
+    /// Request time by what it waited on; `budget` is a slot of [`CONCURRENCY`], or a
+    /// check slot for the article check.
     waits: Mutex<Causes>,
     /// Set for a dry run: the inspection's budget and what the planner saw.
     inspection: Option<Arc<inspect::Run>>,
@@ -555,6 +560,22 @@ impl Job {
 
     /// Takes a request slot, traced from now until [`Job::done`].
     async fn slot(&self) -> (Option<tokio::sync::SemaphorePermit<'_>>, Probe) {
+        let probe = self.probe();
+        let slot = self.requests.acquire().await.ok();
+        probe.step(trace::Step::Budgeted);
+        (slot, probe)
+    }
+
+    /// Takes a [`Client::check_slot`] in place of a request slot, traced like [`Job::slot`].
+    async fn check_slot(&self) -> (infinidysk_nntp::CheckSlot, Probe) {
+        let probe = self.probe();
+        let slot = self.client.check_slot().await;
+        probe.step(trace::Step::Budgeted);
+        (slot, probe)
+    }
+
+    /// A request's trace, queued from now.
+    fn probe(&self) -> Probe {
         let probe = Probe {
             trace: Some(Arc::new(Trace::new(REQUEST_EVENTS))),
             wait: None,
@@ -565,9 +586,7 @@ impl Job {
             held: Some(Arc::clone(&self.progress.held)),
         };
         probe.step(trace::Step::Queued);
-        let slot = self.requests.acquire().await.ok();
-        probe.step(trace::Step::Budgeted);
-        (slot, probe)
+        probe
     }
 
     fn done(&self, probe: &Probe) {

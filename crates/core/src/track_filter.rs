@@ -1,21 +1,30 @@
-//! Hides surplus subtitle tracks of a Matroska file without moving a byte.
+//! Patches the subtitle tracks of a Matroska file without moving a byte.
 //!
-//! [`work_out`] takes what [`mkv::Reader`] read from a file's head, Tags and Cues and
-//! decides which subtitle tracks to hide. It returns a [`Patch`]: edits of the same length
-//! as the bytes they replace (each hidden `TrackEntry` becomes a Void, and the Cues lose the
-//! points of hidden tracks), and the position of every block of a hidden track, whose
-//! one-byte element ID becomes a Void ID. A cue point that names any hidden track is dropped
-//! whole, so a kept track's position in the same point (a video keyframe cued at the same
-//! time) goes with it. The file size and every offset stay the same, so
-//! byte ranges of the patched file line up with the original. When a patch cannot be made
-//! safely, it returns the reason as a [`NoPatch`]. It does no I/O.
+//! [`work_out`] takes what [`mkv::Reader`] read from a file's head, Tags and Cues and a
+//! [`Mode`], and returns a [`Patch`]: edits of the same length as the bytes they replace,
+//! and for [`Mode::Hide`] the blocks to void. The file size and every offset stay the same,
+//! so byte ranges of the patched file line up with the original. When a patch cannot be
+//! made safely, it returns the reason as a [`NoPatch`]. It does no I/O.
+//!
+//! - [`Mode::Trim`] (the default) keeps every track and removes the cue points of subtitle
+//!   tracks: one edit rewrites the Cues element. Each `CuePoint` loses its subtitle
+//!   `CueTrackPositions`, a point left with none is removed, and every other point keeps
+//!   its bytes and its place.
+//! - [`Mode::Hide`] decides which subtitle tracks to hide. Each hidden `TrackEntry` becomes
+//!   a Void, the Cues lose the points of hidden tracks, and every block of a hidden track
+//!   is listed, so its one-byte element ID becomes a Void ID. A cue point that names any
+//!   hidden track is dropped whole, so a kept track's position in the same point (a video
+//!   keyframe cued at the same time) goes with it.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
 use crate::ByteRange;
-use crate::mkv::{self, CLUSTER, CUES, Cues, Mkv, Track, TrackKind, element_header, vint};
+use crate::mkv::{
+    self, CLUSTER, CUES, CuePoint, Cues, Mkv, Track, TrackKind, element_header, vint,
+};
 
 /// Files with at most this many subtitle tracks are left alone.
 pub const SUBTITLE_THRESHOLD: usize = 8;
@@ -28,16 +37,29 @@ pub const CLUSTER_PROBE: usize = 12;
 const SIMPLE_BLOCK: u32 = 0xA3;
 const BLOCK_GROUP: u32 = 0xA0;
 const BLOCK: u32 = 0xA1;
+const CUE_TRACK_POSITIONS: u32 = 0xB7;
 const VOID: u8 = 0xEC;
 
-/// How to hide the surplus subtitle tracks of one file.
+/// What a patch does to a file's subtitle tracks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Mode {
+    /// Remove the cue points of subtitle tracks from the Cues. Every track is kept.
+    #[default]
+    Trim,
+    /// Hide the surplus subtitle tracks, their blocks and the cue points that name them.
+    Hide,
+}
+
+/// How to patch the subtitle tracks of one file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Patch {
-    /// Track numbers of the hidden tracks, in track order.
+    /// The mode the patch was worked out in.
+    pub mode: Mode,
+    /// Track numbers of the hidden tracks, in track order. Empty in [`Mode::Trim`].
     pub hidden: Vec<u64>,
     /// Same-length overwrites, in file order, never overlapping.
     pub edits: Vec<Edit>,
-    /// Every block of a hidden track, distinct, in file order.
+    /// Every block of a hidden track, distinct, in file order. Empty in [`Mode::Trim`].
     pub blocks: Vec<HiddenBlock>,
 }
 
@@ -83,9 +105,11 @@ pub enum NoPatch {
     FewSubtitles { subtitles: usize },
     #[error("every subtitle track is kept")]
     NothingHidden,
-    #[error("two TrackEntries share track number {track}, so its blocks cannot be told apart")]
+    #[error(
+        "two TrackEntries share track number {track}, so its blocks and cue points cannot be told apart"
+    )]
     DuplicateTrackNumber { track: u64 },
-    #[error("the file has no Cues, so the blocks of hidden tracks cannot be found")]
+    #[error("the file has no Cues")]
     NoCues,
     #[error("track {track} has no NUMBER_OF_FRAMES tag, so its blocks cannot be counted")]
     NoFrameCount { track: u64 },
@@ -99,6 +123,8 @@ pub enum NoPatch {
     NoBlockPosition { track: u64 },
     #[error("the rewritten Cues would leave a 1-byte gap, which no Void can fill")]
     CuesGap,
+    #[error("the Cues hold no cue points of subtitle tracks")]
+    NoSubtitleCues,
 }
 
 /// What [`work_out`] decided for one file, as it is stored.
@@ -126,22 +152,72 @@ const fn corrupt(offset: u64, reason: &'static str) -> NoPatch {
     NoPatch::Unreadable(mkv::Error::Corrupt { offset, reason })
 }
 
-/// Works out the patch for the file `read` describes.
+/// Works out the patch in `mode` for the file `read` describes.
 ///
-/// The rule: only a file with more than [`SUBTITLE_THRESHOLD`] subtitle tracks is
-/// patched. It keeps the first English non-forced subtitle track and every English forced
-/// one, and hides every other subtitle track. Video, audio and other tracks are never
-/// hidden. A track is English when its language starts with `en`, in any case. A file with
-/// no English subtitle track has every subtitle track hidden.
+/// [`Mode::Trim`] patches any file whose Cues name a subtitle track (a track whose kind is
+/// [`TrackKind::Subtitle`]), with no threshold and no language rule. It refuses a file
+/// with no Cues, with two `TrackEntries` that share a track number, or whose Cues name no
+/// subtitle track ([`NoPatch::NoSubtitleCues`]). It also refuses Cues whose rewrite would
+/// leave a 1-byte gap ([`NoPatch::CuesGap`]).
 ///
-/// Every block of a hidden track must be located: the track needs a `NUMBER_OF_FRAMES`
-/// tag, every cue of the track a `CueRelativePosition`, and the distinct cued positions
-/// must number exactly its frames.
-pub fn work_out(read: Result<Mkv, mkv::Error>) -> Result<Patch, NoPatch> {
+/// [`Mode::Hide`]'s rule: only a file with more than [`SUBTITLE_THRESHOLD`] subtitle tracks
+/// is patched. It keeps the first English non-forced subtitle track and every English
+/// forced one, and hides every other subtitle track. Video, audio and other tracks are
+/// never hidden. A track is English when its language starts with `en`, in any case. A file
+/// with no English subtitle track has every subtitle track hidden.
+///
+/// In [`Mode::Hide`], every block of a hidden track must be located: the track needs a
+/// `NUMBER_OF_FRAMES` tag, every cue of the track a `CueRelativePosition`, and the distinct
+/// cued positions must number exactly its frames.
+pub fn work_out(read: Result<Mkv, mkv::Error>, mode: Mode) -> Result<Patch, NoPatch> {
     let mkv = read.map_err(|error| match error {
         mkv::Error::NotMatroska(why) => NoPatch::NotMatroska(why),
         other => NoPatch::Unreadable(other),
     })?;
+    match mode {
+        Mode::Trim => trim(&mkv),
+        Mode::Hide => hide(&mkv),
+    }
+}
+
+/// The [`Mode::Trim`] patch: one edit that rewrites the Cues without subtitle positions.
+fn trim(mkv: &Mkv) -> Result<Patch, NoPatch> {
+    let cues = mkv.cues.as_ref().ok_or(NoPatch::NoCues)?;
+    unique_track_numbers(mkv)?;
+    let subtitles: Vec<u64> = mkv
+        .tracks
+        .iter()
+        .filter(|t| t.kind == TrackKind::Subtitle)
+        .map(|t| t.number)
+        .collect();
+    if !subtitles.iter().any(|&track| mkv.cue_count(track) > 0) {
+        return Err(NoPatch::NoSubtitleCues);
+    }
+    let edit = trim_cues(cues, &subtitles)?.ok_or(NoPatch::NoSubtitleCues)?;
+    Ok(Patch {
+        mode: Mode::Trim,
+        hidden: Vec::new(),
+        edits: vec![edit],
+        blocks: Vec::new(),
+    })
+}
+
+/// Refuses two `TrackEntries` with one track number: their blocks and cues cannot be told
+/// apart.
+fn unique_track_numbers(mkv: &Mkv) -> Result<(), NoPatch> {
+    let mut numbers = BTreeSet::new();
+    for track in &mkv.tracks {
+        if !numbers.insert(track.number) {
+            return Err(NoPatch::DuplicateTrackNumber {
+                track: track.number,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The [`Mode::Hide`] patch.
+fn hide(mkv: &Mkv) -> Result<Patch, NoPatch> {
     let subtitles: Vec<&Track> = mkv
         .tracks
         .iter()
@@ -157,19 +233,12 @@ pub fn work_out(read: Result<Mkv, mkv::Error>) -> Result<Patch, NoPatch> {
         return Err(NoPatch::NothingHidden);
     }
     let cues = mkv.cues.as_ref().ok_or(NoPatch::NoCues)?;
-    let mut numbers = BTreeSet::new();
-    for track in &mkv.tracks {
-        if !numbers.insert(track.number) {
-            return Err(NoPatch::DuplicateTrackNumber {
-                track: track.number,
-            });
-        }
-    }
+    unique_track_numbers(mkv)?;
 
     // Distinct already: each track's positions are distinct and track numbers are unique.
     let mut blocks = Vec::new();
     for track in &hidden {
-        blocks.extend(located_blocks(&mkv, cues, track)?);
+        blocks.extend(located_blocks(mkv, cues, track)?);
     }
     blocks.sort_by_key(|b| (b.cluster_at, b.relative, b.track));
 
@@ -195,6 +264,7 @@ pub fn work_out(read: Result<Mkv, mkv::Error>) -> Result<Patch, NoPatch> {
         }
     }
     Ok(Patch {
+        mode: Mode::Hide,
         hidden: hidden_numbers,
         edits,
         blocks,
@@ -263,37 +333,156 @@ fn located_blocks(mkv: &Mkv, cues: &Cues, track: &Track) -> Result<Vec<HiddenBlo
 // only the kept points' ranges and the edit is described as those ranges plus a Void
 // header, both read from the file when the patch is applied.
 fn rewrite_cues(cues: &Cues, hidden: &[u64]) -> Result<Option<Edit>, NoPatch> {
-    let element = cues.element;
-    let bad = |reason| corrupt(element.start, reason);
-    let body_at = element
-        .end
-        .checked_sub(cues.body.len() as u64)
-        .ok_or_else(|| bad("Cues body longer than the element"))?;
-    let size_len = body_at
-        .checked_sub(element.start)
-        .and_then(|header| header.checked_sub(CUES.to_be_bytes().len() as u64))
-        .and_then(|len| usize::try_from(len).ok())
-        .ok_or_else(|| bad("Cues header of an impossible length"))?;
-
+    let layout = CuesLayout::of(cues)?;
     let mut kept = Vec::new();
     for point in &cues.points {
         if point.positions.iter().any(|p| hidden.contains(&p.track)) {
             continue;
         }
-        let bytes = point
+        kept.push(layout.point_bytes(cues, point)?);
+    }
+    cues_edit(cues, &layout, &kept)
+}
+
+/// The Cues element without the cue positions of `subtitles` (track numbers), laid out as
+/// [`rewrite_cues`] lays it out. Each `CuePoint` that names a subtitle track loses its
+/// subtitle `CueTrackPositions`; one left with none is removed. A rewritten point is its
+/// ID, a size field of its old size field's length holding its new body length, then its
+/// other children in order, each byte for byte. A point that names no subtitle track keeps
+/// its bytes. `None` when nothing is removed.
+///
+/// The `CuesGap` refusal stays though no file the reader accepts reaches it: the gap is
+/// the old body length minus the new one, every removed part is a whole element of at
+/// least 2 bytes (1-byte ID, 1-byte size), and every size field keeps its length, so a
+/// trim that removes anything leaves a gap of at least 2. A stray byte in the Cues body,
+/// the one other way to a gap of 1, makes the reader refuse the file.
+// ponytail: the same two copies of the Cues as `rewrite_cues`, plus each rewritten point
+// once more until the edit is assembled; the upgrade path is the same.
+fn trim_cues(cues: &Cues, subtitles: &[u64]) -> Result<Option<Edit>, NoPatch> {
+    let layout = CuesLayout::of(cues)?;
+    let mut kept: Vec<Cow<'_, [u8]>> = Vec::new();
+    for point in &cues.points {
+        let bytes = layout.point_bytes(cues, point)?;
+        if point
+            .positions
+            .iter()
+            .all(|p| !subtitles.contains(&p.track))
+        {
+            kept.push(Cow::Borrowed(bytes));
+        } else if let Some(rewritten) = trim_point(bytes, point, subtitles)
+            .map_err(|reason| corrupt(point.range.start, reason))?
+        {
+            kept.push(Cow::Owned(rewritten));
+        }
+    }
+    cues_edit(cues, &layout, &kept)
+}
+
+/// The `CuePoint` in `bytes` without the `CueTrackPositions` of `subtitles`; `None` when
+/// it is left with none. `point.positions` holds one position per `CueTrackPositions`
+/// child, in child order, as the reader read them from these bytes.
+fn trim_point(
+    bytes: &[u8],
+    point: &CuePoint,
+    subtitles: &[u64],
+) -> Result<Option<Vec<u8>>, &'static str> {
+    const BAD: &str = "a CuePoint unlike the one the reader read";
+    let (_, header_len, size) = element_header(bytes).map_err(|_| BAD)?;
+    let id_len = bytes.first().ok_or(BAD)?.leading_zeros() as usize + 1;
+    let size_len = header_len.checked_sub(id_len).ok_or(BAD)?;
+    let body = bytes.get(header_len..).ok_or(BAD)?;
+    if size.and_then(|size| usize::try_from(size).ok()) != Some(body.len()) {
+        return Err(BAD);
+    }
+
+    let mut positions = point.positions.iter();
+    // The old header first; its size field is overwritten once the new body is known.
+    let mut out = Vec::with_capacity(bytes.len());
+    out.extend_from_slice(bytes.get(..header_len).ok_or(BAD)?);
+    let mut kept_any = false;
+    let mut pos = 0;
+    while pos < body.len() {
+        let rest = body.get(pos..).ok_or(BAD)?;
+        let (id, child_header, child_size) = element_header(rest).map_err(|_| BAD)?;
+        let end = child_size
+            .and_then(|size| usize::try_from(size).ok())
+            .and_then(|size| child_header.checked_add(size))
+            .ok_or(BAD)?;
+        let child = rest.get(..end).ok_or(BAD)?;
+        pos = pos.checked_add(end).ok_or(BAD)?;
+        if id == CUE_TRACK_POSITIONS {
+            let position = positions.next().ok_or(BAD)?;
+            if subtitles.contains(&position.track) {
+                continue;
+            }
+            kept_any = true;
+        }
+        out.extend_from_slice(child);
+    }
+    if positions.next().is_some() {
+        return Err(BAD);
+    }
+    if !kept_any {
+        return Ok(None);
+    }
+    // Shorter than the old body, so it fits the old size field.
+    let body_len = out.len().checked_sub(header_len).ok_or(BAD)?;
+    let size = size_field(body_len as u64, size_len).ok_or(BAD)?;
+    out.get_mut(id_len..header_len)
+        .ok_or(BAD)?
+        .copy_from_slice(&size);
+    Ok(Some(out))
+}
+
+/// Where the Cues body starts, and the length of the Cues size field.
+struct CuesLayout {
+    body_at: u64,
+    size_len: usize,
+}
+
+impl CuesLayout {
+    fn of(cues: &Cues) -> Result<Self, NoPatch> {
+        let element = cues.element;
+        let bad = |reason| corrupt(element.start, reason);
+        let body_at = element
+            .end
+            .checked_sub(cues.body.len() as u64)
+            .ok_or_else(|| bad("Cues body longer than the element"))?;
+        let size_len = body_at
+            .checked_sub(element.start)
+            .and_then(|header| header.checked_sub(CUES.to_be_bytes().len() as u64))
+            .and_then(|len| usize::try_from(len).ok())
+            .ok_or_else(|| bad("Cues header of an impossible length"))?;
+        Ok(Self { body_at, size_len })
+    }
+
+    /// The bytes of `point`, header included, from the Cues body.
+    fn point_bytes<'a>(&self, cues: &'a Cues, point: &CuePoint) -> Result<&'a [u8], NoPatch> {
+        point
             .range
             .start
-            .checked_sub(body_at)
-            .zip(point.range.end.checked_sub(body_at))
+            .checked_sub(self.body_at)
+            .zip(point.range.end.checked_sub(self.body_at))
             .and_then(|(start, end)| {
                 let start = usize::try_from(start).ok()?;
                 let end = usize::try_from(end).ok()?;
                 cues.body.get(start..end)
             })
-            .ok_or_else(|| bad("CuePoint outside the Cues body"))?;
-        kept.push(bytes);
+            .ok_or_else(|| corrupt(cues.element.start, "CuePoint outside the Cues body"))
     }
-    let kept_len: usize = kept.iter().map(|bytes| bytes.len()).sum();
+}
+
+/// The edit that overwrites the Cues element with the Cues ID, a size field of the old
+/// one's length, the `kept` points in order, then one Void to the old length. `None` when
+/// they fill the old body exactly; [`NoPatch::CuesGap`] when they leave 1 byte.
+fn cues_edit(
+    cues: &Cues,
+    layout: &CuesLayout,
+    kept: &[impl AsRef<[u8]>],
+) -> Result<Option<Edit>, NoPatch> {
+    let element = cues.element;
+    let bad = |reason| corrupt(element.start, reason);
+    let kept_len: usize = kept.iter().map(|bytes| bytes.as_ref().len()).sum();
     let gap = cues
         .body
         .len()
@@ -306,13 +495,13 @@ fn rewrite_cues(cues: &Cues, hidden: &[u64]) -> Result<Option<Edit>, NoPatch> {
     }
 
     // Shorter than the old body, so it fits the old size field when that body did.
-    let size = size_field(kept_len as u64, size_len)
+    let size = size_field(kept_len as u64, layout.size_len)
         .ok_or_else(|| bad("Cues header of an impossible length"))?;
     let mut bytes = Vec::with_capacity(usize::try_from(element.len()).unwrap_or_default());
     bytes.extend_from_slice(&CUES.to_be_bytes());
     bytes.extend_from_slice(&size);
     for point in kept {
-        bytes.extend_from_slice(point);
+        bytes.extend_from_slice(point.as_ref());
     }
     bytes.extend(void(gap as u64).ok_or(NoPatch::CuesGap)?);
     Ok(Some(Edit {
@@ -450,7 +639,7 @@ fn block_track(bytes: &[u8]) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mkv::{CuePoint, CuePosition};
+    use crate::mkv::CuePosition;
 
     #[test]
     fn void_takes_the_smallest_size_field() {
@@ -578,6 +767,91 @@ mod tests {
         expected.resize(30, 0);
         assert_eq!(edit.at, 100);
         assert_eq!(edit.bytes, expected);
+    }
+
+    #[test]
+    fn trim_a_one_byte_gap_is_refused() {
+        // No file reaches this (see `trim_cues`): only the stray byte is left out.
+        assert_eq!(trim_cues(&cues(&[1, 3], 1), &[4]), Err(NoPatch::CuesGap));
+    }
+
+    #[test]
+    fn trim_with_no_subtitle_position_is_no_edit() {
+        assert_eq!(trim_cues(&cues(&[1, 3], 0), &[4]), Ok(None));
+    }
+
+    #[test]
+    fn trim_removes_a_point_left_with_no_position() {
+        let edit = trim_cues(&cues(&[1, 3, 1], 0), &[3]).unwrap().unwrap();
+        assert_eq!(edit.at, 100);
+        let mut expected = vec![0x1C, 0x53, 0xBB, 0x6B, 0x94];
+        expected.extend(point_bytes(1));
+        expected.extend(point_bytes(1));
+        expected.extend([VOID, 0x88, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(edit.bytes, expected);
+    }
+
+    #[test]
+    fn trim_keeps_the_other_positions_of_a_mixed_point() {
+        let position = |track| CuePosition {
+            track,
+            cluster_at: 0,
+            relative: Some(0),
+        };
+        // One point of track 1 (10 bytes), then one of tracks 1, 3 and 2 whose size field
+        // is 2 bytes long (21 bytes).
+        let alone = point_bytes(1);
+        let mixed = vec![
+            0xBB, 0x40, 0x12, 0xB3, 0x81, 0x00, 0xB7, 0x83, 0xF7, 0x81, 1, 0xB7, 0x83, 0xF7, 0x81,
+            3, 0xB7, 0x83, 0xF7, 0x81, 2,
+        ];
+        let cues = Cues {
+            element: ByteRange {
+                start: 100,
+                end: 136,
+            },
+            body: [alone.clone(), mixed].concat(),
+            points: vec![
+                CuePoint {
+                    time: 0,
+                    positions: vec![position(1)],
+                    range: ByteRange {
+                        start: 105,
+                        end: 115,
+                    },
+                },
+                CuePoint {
+                    time: 0,
+                    positions: vec![position(1), position(3), position(2)],
+                    range: ByteRange {
+                        start: 115,
+                        end: 136,
+                    },
+                },
+            ],
+        };
+        let edit = trim_cues(&cues, &[3]).unwrap().unwrap();
+        let mut expected = vec![0x1C, 0x53, 0xBB, 0x6B, 0x9A];
+        expected.extend(alone);
+        expected.extend([
+            0xBB, 0x40, 0x0D, 0xB3, 0x81, 0x00, 0xB7, 0x83, 0xF7, 0x81, 1, 0xB7, 0x83, 0xF7, 0x81,
+            2,
+        ]);
+        expected.extend([VOID, 0x83, 0, 0, 0]);
+        assert_eq!(edit.at, 100);
+        assert_eq!(edit.bytes, expected);
+    }
+
+    #[test]
+    fn trim_refuses_a_point_unlike_its_positions() {
+        // The reader saw two positions; the bytes hold one.
+        let mut cues = cues(&[1], 0);
+        let positions = &mut cues.points[0].positions;
+        positions.push(positions[0].clone());
+        assert!(matches!(
+            trim_cues(&cues, &[1]),
+            Err(NoPatch::Unreadable(mkv::Error::Corrupt { offset: 105, .. }))
+        ));
     }
 
     #[test]

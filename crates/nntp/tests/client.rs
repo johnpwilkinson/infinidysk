@@ -208,6 +208,17 @@ fn provider(
     backbone: Option<&str>,
     downloads: &Arc<Downloads>,
 ) -> Provider {
+    provider_with(port, priority, backbone, downloads, 2)
+}
+
+/// [`provider`] allowing `connections`.
+fn provider_with(
+    port: u16,
+    priority: u32,
+    backbone: Option<&str>,
+    downloads: &Arc<Downloads>,
+    connections: usize,
+) -> Provider {
     let endpoint = Endpoint::new(
         "127.0.0.1",
         port,
@@ -217,7 +228,7 @@ fn provider(
     )
     .unwrap();
     let config = PoolConfig {
-        max_connections: 2,
+        max_connections: connections,
         pipeline_depth: 2,
         idle_timeout: Duration::from_secs(5),
         min_connections: 0,
@@ -233,6 +244,147 @@ fn provider(
 
 async fn body(client: &Client, id: &str) -> Result<infinidysk_nntp::Body, Error> {
     client.body(id, Workload::Stream, None).await
+}
+
+/// Whether `slot` is still waiting after a moment.
+async fn waits<F: Future>(slot: &mut std::pin::Pin<&mut F>) -> bool {
+    tokio::time::timeout(Duration::from_millis(20), slot.as_mut())
+        .await
+        .is_err()
+}
+
+#[tokio::test]
+async fn check_slots_are_as_wide_as_the_first_level_and_follow_a_replace() {
+    // No request is sent: the pools only give their connection limits.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let downloads = Downloads::new(8);
+    let client = Client::new([
+        provider_with(port, 0, None, &downloads, 2),
+        // A later level does not widen the check.
+        provider_with(port + 1, 1, None, &downloads, 16),
+    ]);
+    let first = client.check_slot().await;
+    let second = client.check_slot().await;
+    let third = client.check_slot();
+    tokio::pin!(third);
+    assert!(waits(&mut third).await, "a third slot on two connections");
+
+    // Slots held across a provider change count against the new width.
+    client.replace([provider_with(port, 0, None, &downloads, 4)]);
+    let third = tokio::time::timeout(Duration::from_secs(1), third)
+        .await
+        .expect("a wider level admits the waiter while both slots are held");
+    let fourth = tokio::time::timeout(Duration::from_secs(1), client.check_slot())
+        .await
+        .expect("the fourth of four");
+    let fifth = client.check_slot();
+    tokio::pin!(fifth);
+    assert!(waits(&mut fifth).await, "a fifth slot on four connections");
+
+    client.replace([provider_with(port, 0, None, &downloads, 1)]);
+    drop((first, second, third));
+    assert!(
+        waits(&mut fifth).await,
+        "the one connection is still held by the fourth"
+    );
+    drop(fourth);
+    let only = tokio::time::timeout(Duration::from_secs(1), fifth)
+        .await
+        .expect("the last old slot freed makes room for one");
+    let next = client.check_slot();
+    tokio::pin!(next);
+    assert!(waits(&mut next).await, "a second slot on one connection");
+    drop(only);
+    let _next = tokio::time::timeout(Duration::from_secs(1), next)
+        .await
+        .expect("a freed slot goes to the waiter");
+}
+
+#[tokio::test]
+async fn check_slots_follow_a_retire() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let downloads = Downloads::new(8);
+    let client = Client::new([provider_with(port, 0, None, &downloads, 2)]);
+    let first = client.check_slot().await;
+    let second = client.check_slot().await;
+    let third = client.check_slot();
+    tokio::pin!(third);
+    assert!(waits(&mut third).await, "a third slot on two connections");
+
+    client.retire([provider_with(port, 0, None, &downloads, 4)]);
+    let third = tokio::time::timeout(Duration::from_secs(1), third)
+        .await
+        .expect("a wider retired-to level admits the waiter");
+    // The two held before the change still count: one more fits, and no more.
+    let fourth = tokio::time::timeout(Duration::from_secs(1), client.check_slot())
+        .await
+        .expect("the fourth of four");
+    let next = client.check_slot();
+    tokio::pin!(next);
+    assert!(waits(&mut next).await, "a fifth slot on four connections");
+    drop(first);
+    let _fifth = tokio::time::timeout(Duration::from_secs(1), next)
+        .await
+        .expect("a freed old slot goes to the waiter");
+    drop((second, third, fourth));
+}
+
+#[tokio::test]
+async fn a_cancelled_waiter_leaves_no_slot_behind_a_narrowing() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let downloads = Downloads::new(8);
+    let client = Client::new([provider_with(port, 0, None, &downloads, 2)]);
+    let first = client.check_slot().await;
+    let second = client.check_slot().await;
+    let mut third = Box::pin(client.check_slot());
+    assert!(
+        waits(&mut third.as_mut()).await,
+        "a third slot on two connections"
+    );
+    // The freed slot goes to the waiter, which is not polled again before the narrowing
+    // and is then cancelled, as an import that stops while it waits.
+    drop(first);
+    client.replace([provider_with(port, 0, None, &downloads, 1)]);
+    drop(third);
+    let next = client.check_slot();
+    tokio::pin!(next);
+    assert!(
+        waits(&mut next).await,
+        "a slot on one connection while the second is still held"
+    );
+    drop(second);
+    let _next = tokio::time::timeout(Duration::from_secs(1), next)
+        .await
+        .expect("the held slot freed makes room");
+}
+
+#[tokio::test]
+async fn a_freed_check_slot_goes_to_the_oldest_waiter() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let client = Client::new([provider_with(port, 0, None, &Downloads::new(1), 1)]);
+    let held = client.check_slot().await;
+    let other = client.check_slot();
+    tokio::pin!(other);
+    assert!(waits(&mut other).await);
+    // The holder frees its slot and asks again at once, as a check refilling its buffer.
+    drop(held);
+    let refill = client.check_slot();
+    tokio::pin!(refill);
+    assert!(
+        waits(&mut refill).await,
+        "the refill queues behind the waiter"
+    );
+    let other = tokio::time::timeout(Duration::from_secs(1), other)
+        .await
+        .expect("the waiter gets the freed slot");
+    drop(other);
+    let _refill = tokio::time::timeout(Duration::from_secs(1), refill)
+        .await
+        .expect("then the refill");
 }
 
 #[tokio::test]

@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use infinidysk_core::mkv::{self, Mkv, Reader, Step};
-use infinidysk_core::track_filter::{NoPatch, Outcome};
+use infinidysk_core::track_filter::{Mode, NoPatch, Outcome};
 use infinidysk_core::{ByteRange, media};
 
 use super::articles::join_all;
@@ -44,7 +44,7 @@ async fn outcome(job: &Job, file: &Volume) -> Outcome {
     // A file read whole that is not left alone for its few subtitle tracks has more than
     // the threshold: a patch was wanted.
     let parsed = read.is_ok();
-    let result = infinidysk_core::track_filter::work_out(read);
+    let result = infinidysk_core::track_filter::work_out(read, Mode::Hide);
     match &result {
         Ok(patch) => tracing::debug!(
             target: "infinidysk_queue::import",

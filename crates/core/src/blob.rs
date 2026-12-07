@@ -25,7 +25,8 @@
 //! newer variant never passes under an older version. Writers emit the lowest version
 //! that holds the data, so files without newer features stay readable by older readers.
 //!
-//! Track-filter versions: 1 = one [`Outcome`]: `Patch` (hidden track numbers, then the
+//! Track-filter versions: 1 = one [`Outcome`]: `Patch` (the mode as a variant index, 0 =
+//! trim and 1 = hide, then the hidden track numbers, then the
 //! edits as (offset, bytes), then the hidden blocks as (track, Cluster offset, relative
 //! offset)) or `NoPatch` (the reason text).
 
@@ -636,8 +637,9 @@ mod tests {
 
     #[test]
     fn track_filter_v1_header_and_wire_bytes_are_pinned() {
-        use crate::track_filter::{Edit, HiddenBlock, Patch};
+        use crate::track_filter::{Edit, HiddenBlock, Mode, Patch};
         let patch = Outcome::Patch(Patch {
+            mode: Mode::Hide,
             hidden: vec![5],
             edits: vec![Edit {
                 at: 300,
@@ -649,8 +651,8 @@ mod tests {
                 relative: 7,
             }],
         });
-        // Variant 0; hidden [5]; edits [(300, [EC 80])]; blocks [(5, 1000, 7)].
-        let patch_payload = vec![0, 1, 5, 1, 0xAC, 0x02, 2, 0xEC, 0x80, 1, 5, 0xE8, 0x07, 7];
+        // Variant 0; mode Hide (1); hidden [5]; edits [(300, [EC 80])]; blocks [(5, 1000, 7)].
+        let patch_payload = vec![0, 1, 1, 5, 1, 0xAC, 0x02, 2, 0xEC, 0x80, 1, 5, 0xE8, 0x07, 7];
         let no_patch = Outcome::NoPatch {
             reason: "every subtitle track is kept".into(),
         };

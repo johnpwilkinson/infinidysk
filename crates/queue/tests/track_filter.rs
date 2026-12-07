@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use infinidysk_core::blob::{self, Blob, Kind};
 use infinidysk_core::mkv::{Mkv, Reader, Step};
-use infinidysk_core::track_filter::{NoPatch, Outcome, work_out};
+use infinidysk_core::track_filter::{Mode, NoPatch, Outcome, work_out};
 use infinidysk_core::{ItemId, media};
 use infinidysk_db::{Db, Item, JobStatus};
 use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
@@ -262,7 +262,7 @@ async fn many_subtitles_get_a_patch_that_survives_a_restart_and_goes_with_its_fi
     let queue = import(&server, &path, job, &nzb(&[&clip, &srt]), true).await;
     let db = queue.db().clone();
 
-    let expected = Outcome::from(work_out(read_whole(&mkv.data)));
+    let expected = Outcome::from(work_out(read_whole(&mkv.data), Mode::Hide));
     assert!(matches!(&expected, Outcome::Patch(p) if p.hidden.len() == 32));
     let video = file(&db, job, ".mkv").await;
     assert_eq!(stored(&db, &video).await.as_ref(), Some(&expected));
@@ -316,7 +316,7 @@ async fn many_subtitles_without_a_patch_warn_once_with_the_reason() {
     let queue = import(&server, &path, job, &nzb(&[&clip]), true).await;
     let db = queue.db();
 
-    let no = work_out(read_whole(&mkv.data)).unwrap_err();
+    let no = work_out(read_whole(&mkv.data), Mode::Hide).unwrap_err();
     assert!(matches!(no, NoPatch::CueCountDiffers { .. }), "{no}");
     let video = file(db, job, ".mkv").await;
     assert_eq!(
@@ -405,7 +405,7 @@ async fn an_unreadable_matroska_file_stores_the_reader_s_reason() {
     let queue = import(&server, &path, job, &nzb(&[&clip]), true).await;
     let db = queue.db();
 
-    let no = work_out(read_whole(&data)).unwrap_err();
+    let no = work_out(read_whole(&data), Mode::Hide).unwrap_err();
     assert!(
         matches!(no, NoPatch::Unreadable(_) | NoPatch::NotMatroska(_)),
         "{no}"

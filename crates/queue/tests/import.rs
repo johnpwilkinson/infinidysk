@@ -3639,9 +3639,14 @@ fn vfs_over(servers: &[&LoopbackServer], db: &Db) -> infinidysk_vfs::Vfs {
             backbone: None,
         }
     }));
+    vfs_with(db, Arc::new(client))
+}
+
+/// A vfs over `db` that reads through `client`.
+fn vfs_with(db: &Db, client: Arc<Client>) -> infinidysk_vfs::Vfs {
     infinidysk_vfs::Vfs::new(
         db.clone(),
-        Arc::new(client),
+        client,
         infinidysk_stream::Budget::new(4 << 20),
         1 << 20,
         "/mnt",
@@ -3669,6 +3674,91 @@ async fn open(
         .unwrap()
         .unwrap();
     (node.size(), reader)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_is_served_while_a_full_check_holds_the_connections() {
+    use tokio::io::AsyncReadExt as _;
+    const CONNECTIONS: usize = 8;
+    const BIG: usize = 1_200_000;
+    let clip = mkv(4000, 1);
+    let c = post("c", "Clip.mkv", &clip, 1000);
+    // 1,200 articles: at 20 ms a STAT its check outlasts the read many times over.
+    let b = post("b", "Big.mkv", &mkv(BIG, 2), 1000);
+    let server = LoopbackServer::start_impaired(
+        [c.clone(), b.clone()].concat(),
+        infinidysk_testkit::Impairment {
+            response_delay: Duration::from_millis(20),
+            ..infinidysk_testkit::Impairment::default()
+        },
+    )
+    .await
+    .unwrap();
+    let path = std::env::temp_dir().join(format!("infinidysk-queue-{}.sqlite", ItemId::new()));
+    let (queue, client) = queue_budgeted(&[&server], &path, CONNECTIONS, 32).await;
+    queue.update_rules(|r| r.check_percent = 100);
+    let queue = Arc::new(queue);
+    let db = queue.db().clone();
+    let history = run(&queue, &db, &nzb(&[("Clip.mkv", &c, 4000, 1000)])).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+
+    let id = queue
+        .enqueue(
+            &Submission {
+                file_name: "big.nzb",
+                category: "tv",
+                priority: 0,
+                post_processing: 0,
+            },
+            &nzb(&[("Big.mkv", &b, BIG, 1000)]),
+        )
+        .await
+        .unwrap();
+    let import = tokio::spawn({
+        let queue = Arc::clone(&queue);
+        async move { queue.process_next().await }
+    });
+    // The pool keeps one connection for playback; the check holds every other one.
+    let full = async {
+        while !(queue
+            .progress()
+            .iter()
+            .any(|(_, s)| s.step == import::Step::Checking)
+            && server.open_connections() >= CONNECTIONS - 1)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), full)
+        .await
+        .expect("the import's check holds every background connection");
+
+    let vfs = vfs_with(&db, client);
+    let (_, mut reader) = open(&vfs, "/content/tv/job/job.mkv").await;
+    let mut read = Vec::new();
+    reader.read_to_end(&mut read).await.unwrap();
+    assert!(read == clip, "the imported file reads back");
+    assert!(
+        queue
+            .progress()
+            .iter()
+            .any(|(job, s)| *job == id && s.step == import::Step::Checking),
+        "the read ended while the check was still running"
+    );
+
+    assert!(import.await.unwrap());
+    let history = db.history_entry(id).await.unwrap().unwrap();
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

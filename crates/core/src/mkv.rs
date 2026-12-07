@@ -63,7 +63,7 @@ pub struct Mkv {
     /// or indexed by the `SeekHead`. Empty when the file has none.
     pub frames: BTreeMap<u64, u64>,
     /// `None` when the file has no Cues element the reader could find.
-    pub cues: Option<Vec<CuePoint>>,
+    pub cues: Option<Cues>,
 }
 
 impl Mkv {
@@ -72,7 +72,7 @@ impl Mkv {
     pub fn cue_count(&self, track: u64) -> usize {
         self.cues
             .iter()
-            .flatten()
+            .flat_map(|cues| &cues.points)
             .flat_map(|point| &point.positions)
             .filter(|position| position.track == track)
             .count()
@@ -91,6 +91,8 @@ pub struct Track {
     pub language: String,
     pub forced: bool,
     pub default: bool,
+    /// Absolute range of the whole `TrackEntry` element, header included.
+    pub entry: ByteRange,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,12 +115,24 @@ impl TrackKind {
     }
 }
 
+/// The Cues element.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cues {
+    /// Absolute range of the whole element, header included.
+    pub element: ByteRange,
+    /// The body bytes, which end at `element.end`.
+    pub body: Vec<u8>,
+    pub points: Vec<CuePoint>,
+}
+
 /// One `CuePoint`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CuePoint {
     /// `CueTime`, in Segment timestamp units.
     pub time: u64,
     pub positions: Vec<CuePosition>,
+    /// Absolute range of the whole `CuePoint` element, header included.
+    pub range: ByteRange,
 }
 
 /// One `CueTrackPositions`.
@@ -168,7 +182,7 @@ pub struct Reader {
     tracks: Option<Vec<Track>>,
     /// From every Tags element read, the first count for each `TrackUID` winning.
     frames: BTreeMap<u64, u64>,
-    cues: Option<Vec<CuePoint>>,
+    cues: Option<Cues>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -351,7 +365,16 @@ impl Reader {
                             self.frames.entry(uid).or_insert(count);
                         }
                     }
-                    _ => self.cues = Some(cues(bytes, body.start, self.segment.start)?),
+                    _ => {
+                        self.cues = Some(Cues {
+                            element: ByteRange {
+                                start: at,
+                                end: body.end,
+                            },
+                            points: cues(bytes, body.start, self.segment.start)?,
+                            body: bytes.to_vec(),
+                        });
+                    }
                 }
                 Ok(if walking {
                     Phase::Walk(body.end)
@@ -552,6 +575,14 @@ struct Child<'a> {
 }
 
 impl Child<'_> {
+    /// The whole element, header included.
+    fn range(&self) -> ByteRange {
+        ByteRange {
+            start: self.at,
+            end: self.body_at.saturating_add(self.body.len() as u64),
+        }
+    }
+
     /// An unsigned integer; an empty element takes the schema's `default`, as EBML says.
     fn uint_or(&self, default: u64) -> Result<u64, Error> {
         if self.body.is_empty() {
@@ -729,6 +760,7 @@ fn track(entry: &Child<'_>) -> Result<Track, Error> {
         language,
         forced,
         default,
+        entry: entry.range(),
     })
 }
 
@@ -798,7 +830,11 @@ fn cues(body: &[u8], base: u64, segment: u64) -> Result<Vec<CuePoint>, Error> {
             }
         }
         let time = time.ok_or_else(|| corrupt(point.at, "CuePoint without CueTime"))?;
-        points.push(CuePoint { time, positions });
+        points.push(CuePoint {
+            time,
+            positions,
+            range: point.range(),
+        });
     }
     Ok(points)
 }

@@ -28,7 +28,7 @@
 //! Track-filter versions: 1 = one [`Outcome`]: `Patch` (the mode as a variant index, 0 =
 //! trim and 1 = hide, then the hidden track numbers, then the
 //! edits as (offset, bytes), then the hidden blocks as (track, Cluster offset, relative
-//! offset)) or `NoPatch` (the reason text).
+//! offset)) or `NoPatch` (the reason text, and no mode).
 
 use serde::{Deserialize, Serialize};
 use std::io::Read as _;
@@ -638,7 +638,7 @@ mod tests {
     #[test]
     fn track_filter_v1_header_and_wire_bytes_are_pinned() {
         use crate::track_filter::{Edit, HiddenBlock, Mode, Patch};
-        let patch = Outcome::Patch(Patch {
+        let hide = Outcome::Patch(Patch {
             mode: Mode::Hide,
             hidden: vec![5],
             edits: vec![Edit {
@@ -652,14 +652,31 @@ mod tests {
             }],
         });
         // Variant 0; mode Hide (1); hidden [5]; edits [(300, [EC 80])]; blocks [(5, 1000, 7)].
-        let patch_payload = vec![0, 1, 1, 5, 1, 0xAC, 0x02, 2, 0xEC, 0x80, 1, 5, 0xE8, 0x07, 7];
+        let hide_payload = vec![
+            0, 1, 1, 5, 1, 0xAC, 0x02, 2, 0xEC, 0x80, 1, 5, 0xE8, 0x07, 7,
+        ];
+        let trim = Outcome::Patch(Patch {
+            mode: Mode::Trim,
+            hidden: Vec::new(),
+            edits: vec![Edit {
+                at: 300,
+                bytes: vec![0xEC, 0x80],
+            }],
+            blocks: Vec::new(),
+        });
+        // Variant 0; mode Trim (0); no hidden tracks; edits [(300, [EC 80])]; no blocks.
+        let trim_payload = vec![0, 0, 0, 1, 0xAC, 0x02, 2, 0xEC, 0x80, 0];
         let no_patch = Outcome::NoPatch {
             reason: "every subtitle track is kept".into(),
         };
         // Variant 1; the reason as a length and its UTF-8 bytes.
         let mut no_patch_payload = vec![1, 28];
         no_patch_payload.extend_from_slice(b"every subtitle track is kept");
-        for (outcome, payload) in [(patch, patch_payload), (no_patch, no_patch_payload)] {
+        for (outcome, payload) in [
+            (hide, hide_payload),
+            (trim, trim_payload),
+            (no_patch, no_patch_payload),
+        ] {
             let bytes = encode(Kind::TrackFilter, 1, &payload).unwrap();
             assert_eq!(decode_track_filter(&bytes).unwrap(), outcome);
             let written = encode_track_filter(&outcome).unwrap();

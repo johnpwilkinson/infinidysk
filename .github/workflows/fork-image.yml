@@ -1,0 +1,57 @@
+name: Fork image
+
+# This fork's own image, for one x86_64 host: built from feat/track-filter on every push to it, or on demand
+# from any branch. Upstream's workflows are left as they are; this one publishes under the fork owner's name.
+on:
+  push:
+    branches: [feat/track-filter]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  image:
+    if: github.repository != 'infinidysk/infinidysk'
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: names
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          branch="${GITHUB_REF_NAME//\//-}"
+          echo "image=ghcr.io/$owner/infinidysk" >> "$GITHUB_OUTPUT"
+          echo "short=${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          build-args: |
+            COMMIT=${{ github.sha }}
+            BUILD=${{ steps.names.outputs.short }}
+            VERSION=fork-${{ steps.names.outputs.branch }}
+          tags: |
+            ${{ steps.names.outputs.image }}:sha-${{ steps.names.outputs.short }}
+            ${{ steps.names.outputs.image }}:${{ steps.names.outputs.branch }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          push: true
+          cache-from: type=gha,scope=fork-amd64
+          cache-to: type=gha,scope=fork-amd64,mode=max

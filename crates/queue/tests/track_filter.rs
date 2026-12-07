@@ -424,7 +424,7 @@ async fn an_unreadable_matroska_file_stores_the_reader_s_reason() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_cues_article_missing_everywhere_stores_nothing_and_the_import_completes() {
+async fn a_cues_article_missing_everywhere_stores_the_reason_and_the_import_completes() {
     logs();
     let mkv = MkvSpec::many_subtitles(34, 1025).generate();
     let clip = posted("c", "Clip.mkv", mkv.data.clone());
@@ -445,7 +445,13 @@ async fn a_cues_article_missing_everywhere_stores_nothing_and_the_import_complet
     let db = queue.db();
 
     let video = file(db, job, ".mkv").await;
-    assert_eq!(stored(db, &video).await, None);
+    let Some(Outcome::NoPatch { reason }) = stored(db, &video).await else {
+        panic!("a file that could not be read is stored with the reason");
+    };
+    assert!(
+        reason.starts_with("the file could not be read: "),
+        "{reason}"
+    );
     let lines = filter_lines(&video.name);
     assert_eq!(lines.len(), 1, "{lines:#?}");
     assert!(lines[0].contains(" DEBUG "), "{lines:#?}");

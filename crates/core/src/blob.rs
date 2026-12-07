@@ -3,7 +3,7 @@
 //! ```text
 //! offset  size  field
 //! 0       3     magic "IDB"
-//! 3       1     kind: 1 = file metadata, 2 = NZB
+//! 3       1     kind: 1 = file metadata, 2 = NZB, 3 = track filter
 //! 4       2     schema version, little-endian u16
 //! 6       ..    one zstd frame
 //! ```
@@ -24,11 +24,17 @@
 //! recovery-set IDs). Versions 2 to 4 decode through a frozen copy of the enum, so a
 //! newer variant never passes under an older version. Writers emit the lowest version
 //! that holds the data, so files without newer features stay readable by older readers.
+//!
+//! Track-filter versions: 1 = one [`Outcome`]: `Patch` (the mode as a variant index, 0 =
+//! trim and 1 = hide, then the hidden track numbers, then the
+//! edits as (offset, bytes), then the hidden blocks as (track, Cluster offset, relative
+//! offset)) or `NoPatch` (the reason text, and no mode).
 
 use serde::{Deserialize, Serialize};
 use std::io::Read as _;
 
 use crate::crypt::BLOCK;
+use crate::track_filter::Outcome;
 use crate::{FileMeta, FilePart, MultipartFile, NzbFile, SlicedFile};
 
 const MAGIC: &[u8; 3] = b"IDB";
@@ -37,6 +43,8 @@ const HEADER_LEN: usize = 6;
 pub const META_VERSION: u16 = 5;
 /// Current NZB layout.
 pub const NZB_VERSION: u16 = 1;
+/// Current track-filter layout.
+pub const TRACK_FILTER_VERSION: u16 = 1;
 const ZSTD_LEVEL: i32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +52,7 @@ const ZSTD_LEVEL: i32 = 3;
 pub enum Kind {
     Meta = 1,
     Nzb = 2,
+    TrackFilter = 3,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -85,6 +94,7 @@ impl<'a> Blob<'a> {
         let kind = match header[3] {
             1 => Kind::Meta,
             2 => Kind::Nzb,
+            3 => Kind::TrackFilter,
             other => return Err(Error::UnknownKind(other)),
         };
         Ok(Self {
@@ -281,6 +291,26 @@ pub fn decode_nzb_limited(bytes: &[u8], limit: usize) -> Result<Vec<u8>, Error> 
         1 => Ok(payload),
         version => Err(Error::UnsupportedVersion {
             kind: Kind::Nzb,
+            version,
+        }),
+    }
+}
+
+pub fn encode_track_filter(outcome: &Outcome) -> Result<Vec<u8>, Error> {
+    encode(
+        Kind::TrackFilter,
+        TRACK_FILTER_VERSION,
+        &postcard::to_stdvec(outcome)?,
+    )
+}
+
+pub fn decode_track_filter(bytes: &[u8]) -> Result<Outcome, Error> {
+    let blob = Blob::parse(bytes)?;
+    let payload = blob.expect(Kind::TrackFilter, usize::MAX)?;
+    match blob.version {
+        1 => Ok(postcard::from_bytes(&payload)?),
+        version => Err(Error::UnsupportedVersion {
+            kind: Kind::TrackFilter,
             version,
         }),
     }
@@ -603,5 +633,94 @@ mod tests {
             Err(Error::UnsupportedVersion { version: 9, .. })
         ));
         assert!(matches!(decode_meta(b"ID"), Err(Error::Header)));
+    }
+
+    #[test]
+    fn track_filter_v1_header_and_wire_bytes_are_pinned() {
+        use crate::track_filter::{Edit, HiddenBlock, Mode, Patch};
+        let hide = Outcome::Patch(Patch {
+            mode: Mode::Hide,
+            hidden: vec![5],
+            edits: vec![Edit {
+                at: 300,
+                bytes: vec![0xEC, 0x80],
+            }],
+            blocks: vec![HiddenBlock {
+                track: 5,
+                cluster_at: 1000,
+                relative: 7,
+            }],
+        });
+        // Variant 0; mode Hide (1); hidden [5]; edits [(300, [EC 80])]; blocks [(5, 1000, 7)].
+        let hide_payload = vec![
+            0, 1, 1, 5, 1, 0xAC, 0x02, 2, 0xEC, 0x80, 1, 5, 0xE8, 0x07, 7,
+        ];
+        let trim = Outcome::Patch(Patch {
+            mode: Mode::Trim,
+            hidden: Vec::new(),
+            edits: vec![Edit {
+                at: 300,
+                bytes: vec![0xEC, 0x80],
+            }],
+            blocks: Vec::new(),
+        });
+        // Variant 0; mode Trim (0); no hidden tracks; edits [(300, [EC 80])]; no blocks.
+        let trim_payload = vec![0, 0, 0, 1, 0xAC, 0x02, 2, 0xEC, 0x80, 0];
+        let no_patch = Outcome::NoPatch {
+            reason: "every subtitle track is kept".into(),
+        };
+        // Variant 1; the reason as a length and its UTF-8 bytes.
+        let mut no_patch_payload = vec![1, 28];
+        no_patch_payload.extend_from_slice(b"every subtitle track is kept");
+        for (outcome, payload) in [
+            (hide, hide_payload),
+            (trim, trim_payload),
+            (no_patch, no_patch_payload),
+        ] {
+            let bytes = encode(Kind::TrackFilter, 1, &payload).unwrap();
+            assert_eq!(decode_track_filter(&bytes).unwrap(), outcome);
+            let written = encode_track_filter(&outcome).unwrap();
+            assert_eq!(
+                &written[..6],
+                b"IDB\x03\x01\x00",
+                "header layout is part of the format"
+            );
+            assert_eq!(
+                Blob::parse(&written)
+                    .unwrap()
+                    .expect(Kind::TrackFilter, usize::MAX)
+                    .unwrap(),
+                payload
+            );
+        }
+    }
+
+    #[test]
+    fn track_filter_readers_reject_foreign_kinds_and_future_versions() {
+        let nzb = encode_nzb(b"<nzb/>").expect("encodes");
+        assert!(matches!(
+            decode_track_filter(&nzb),
+            Err(Error::WrongKind {
+                expected: Kind::TrackFilter,
+                found: Kind::Nzb
+            })
+        ));
+        let outcome = encode_track_filter(&Outcome::NoPatch {
+            reason: "every subtitle track is kept".into(),
+        })
+        .expect("encodes");
+        assert!(matches!(
+            decode_meta(&outcome),
+            Err(Error::WrongKind { .. })
+        ));
+        let mut future = outcome;
+        future[4] = 2;
+        assert!(matches!(
+            decode_track_filter(&future),
+            Err(Error::UnsupportedVersion {
+                kind: Kind::TrackFilter,
+                version: 2
+            })
+        ));
     }
 }

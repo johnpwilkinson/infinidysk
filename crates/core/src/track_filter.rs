@@ -19,6 +19,8 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
+use serde::{Deserialize, Serialize};
+
 use crate::ByteRange;
 use crate::mkv::{
     self, CLUSTER, CUES, CuePoint, Cues, Mkv, Track, TrackKind, element_header, vint,
@@ -39,7 +41,7 @@ const CUE_TRACK_POSITIONS: u32 = 0xB7;
 const VOID: u8 = 0xEC;
 
 /// What a patch does to a file's subtitle tracks.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Mode {
     /// Remove the cue points of subtitle tracks from the Cues. Every track is kept.
     #[default]
@@ -49,7 +51,7 @@ pub enum Mode {
 }
 
 /// How to patch the subtitle tracks of one file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Patch {
     /// The mode the patch was worked out in.
     pub mode: Mode,
@@ -62,7 +64,7 @@ pub struct Patch {
 }
 
 /// Overwrite the file bytes from `at` with `bytes`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Edit {
     pub at: u64,
     pub bytes: Vec<u8>,
@@ -80,7 +82,7 @@ impl Edit {
 }
 
 /// One block of a hidden track, where the Cues say it is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HiddenBlock {
     pub track: u64,
     /// Absolute offset of the Cluster that holds the block.
@@ -123,6 +125,27 @@ pub enum NoPatch {
     CuesGap,
     #[error("the Cues hold no cue points of subtitle tracks")]
     NoSubtitleCues,
+}
+
+/// What [`work_out`] decided for one file, as it is stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Outcome {
+    Patch(Patch),
+    /// The [`NoPatch`] text.
+    NoPatch {
+        reason: String,
+    },
+}
+
+impl From<Result<Patch, NoPatch>> for Outcome {
+    fn from(result: Result<Patch, NoPatch>) -> Self {
+        match result {
+            Ok(patch) => Self::Patch(patch),
+            Err(no) => Self::NoPatch {
+                reason: no.to_string(),
+            },
+        }
+    }
 }
 
 const fn corrupt(offset: u64, reason: &'static str) -> NoPatch {

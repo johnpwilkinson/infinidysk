@@ -200,7 +200,8 @@ impl MkvSpec {
                 ),
             ],
         );
-        let tracks_element = master(TRACKS, &tracks.iter().map(track_entry).collect::<Vec<_>>());
+        let entries: Vec<Vec<u8>> = tracks.iter().map(track_entry).collect();
+        let tracks_element = master(TRACKS, &entries);
         let void = element(VOID, &[0; 64]);
 
         let mut seeks = vec![INFO, TRACKS, CUES];
@@ -216,6 +217,13 @@ impl MkvSpec {
         let tracks_at = info_at + info.len() as u64;
         let clusters_at = tracks_at + tracks_element.len() as u64;
         let segment_data = (ebml.len() + 12) as u64;
+        // The entries end where Tracks ends, right after its header.
+        let header_len = tracks_element.len() - entries.iter().map(Vec::len).sum::<usize>();
+        let mut entry_at = segment_data + tracks_at + header_len as u64;
+        for (track, entry) in tracks.iter_mut().zip(&entries) {
+            track.entry = entry_at..entry_at + entry.len() as u64;
+            entry_at = track.entry.end;
+        }
 
         let mut cluster_bytes = Vec::new();
         let mut blocks = Vec::new();
@@ -293,6 +301,7 @@ impl MkvSpec {
                 forced: false,
                 default: true,
                 frames: 0,
+                entry: 0..0,
             },
             TrackRecord {
                 number: 2,
@@ -304,6 +313,7 @@ impl MkvSpec {
                 forced: false,
                 default: true,
                 frames: 0,
+                entry: 0..0,
             },
         ];
         for (index, subtitle) in self.subtitles.iter().enumerate() {
@@ -317,6 +327,7 @@ impl MkvSpec {
                 forced: subtitle.forced,
                 default: index == 0,
                 frames: 0,
+                entry: 0..0,
             });
         }
         for i in 0..tracks.len() {
@@ -426,6 +437,8 @@ pub struct TrackRecord {
     pub default: bool,
     /// Blocks written for this track.
     pub frames: u64,
+    /// Absolute range of the whole `TrackEntry` element, header included.
+    pub entry: Range<u64>,
 }
 
 /// One block as written.

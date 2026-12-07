@@ -38,14 +38,14 @@ const TAG_TRACK_UID: u32 = 0x63C5;
 const SIMPLE_TAG: u32 = 0x67C8;
 const TAG_NAME: u32 = 0x45A3;
 const TAG_STRING: u32 = 0x4487;
-const CUES: u32 = 0x1C53_BB6B;
+pub(crate) const CUES: u32 = 0x1C53_BB6B;
 const CUE_POINT: u32 = 0xBB;
 const CUE_TIME: u32 = 0xB3;
 const CUE_TRACK_POSITIONS: u32 = 0xB7;
 const CUE_TRACK: u32 = 0xF7;
 const CUE_CLUSTER_POSITION: u32 = 0xF1;
 const CUE_RELATIVE_POSITION: u32 = 0xF0;
-const CLUSTER: u32 = 0x1F43_B675;
+pub(crate) const CLUSTER: u32 = 0x1F43_B675;
 
 const EBML_ID: [u8; 4] = EBML.to_be_bytes();
 /// Room for any element ID and the first byte of its size, which give the header's length.
@@ -63,7 +63,7 @@ pub struct Mkv {
     /// or indexed by the `SeekHead`. Empty when the file has none.
     pub frames: BTreeMap<u64, u64>,
     /// `None` when the file has no Cues element the reader could find.
-    pub cues: Option<Vec<CuePoint>>,
+    pub cues: Option<Cues>,
 }
 
 impl Mkv {
@@ -72,7 +72,7 @@ impl Mkv {
     pub fn cue_count(&self, track: u64) -> usize {
         self.cues
             .iter()
-            .flatten()
+            .flat_map(|cues| &cues.points)
             .flat_map(|point| &point.positions)
             .filter(|position| position.track == track)
             .count()
@@ -91,6 +91,8 @@ pub struct Track {
     pub language: String,
     pub forced: bool,
     pub default: bool,
+    /// Absolute range of the whole `TrackEntry` element, header included.
+    pub entry: ByteRange,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,12 +115,24 @@ impl TrackKind {
     }
 }
 
+/// The Cues element.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cues {
+    /// Absolute range of the whole element, header included.
+    pub element: ByteRange,
+    /// The body bytes, which end at `element.end`.
+    pub body: Vec<u8>,
+    pub points: Vec<CuePoint>,
+}
+
 /// One `CuePoint`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CuePoint {
     /// `CueTime`, in Segment timestamp units.
     pub time: u64,
     pub positions: Vec<CuePosition>,
+    /// Absolute range of the whole `CuePoint` element, header included.
+    pub range: ByteRange,
 }
 
 /// One `CueTrackPositions`.
@@ -168,7 +182,7 @@ pub struct Reader {
     tracks: Option<Vec<Track>>,
     /// From every Tags element read, the first count for each `TrackUID` winning.
     frames: BTreeMap<u64, u64>,
-    cues: Option<Vec<CuePoint>>,
+    cues: Option<Cues>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -205,7 +219,7 @@ struct Header {
 }
 
 /// Why an element header could not be decoded.
-enum Bad {
+pub(crate) enum Bad {
     /// The bytes ran out.
     Short,
     Invalid(&'static str),
@@ -351,7 +365,16 @@ impl Reader {
                             self.frames.entry(uid).or_insert(count);
                         }
                     }
-                    _ => self.cues = Some(cues(bytes, body.start, self.segment.start)?),
+                    _ => {
+                        self.cues = Some(Cues {
+                            element: ByteRange {
+                                start: at,
+                                end: body.end,
+                            },
+                            points: cues(bytes, body.start, self.segment.start)?,
+                            body: bytes.to_vec(),
+                        });
+                    }
                 }
                 Ok(if walking {
                     Phase::Walk(body.end)
@@ -513,7 +536,7 @@ fn header_len(b: &[u8]) -> Option<u64> {
 }
 
 /// Element ID, header length and size (`None`: unknown) at the start of `b`.
-fn element_header(b: &[u8]) -> Result<(u32, usize, Option<u64>), Bad> {
+pub(crate) fn element_header(b: &[u8]) -> Result<(u32, usize, Option<u64>), Bad> {
     let first = *b.first().ok_or(Bad::Short)?;
     let id_len = first.leading_zeros() as usize + 1;
     if id_len > 4 {
@@ -525,20 +548,27 @@ fn element_header(b: &[u8]) -> Result<(u32, usize, Option<u64>), Bad> {
         .iter()
         .fold(0u32, |v, &x| (v << 8) | u32::from(x));
 
-    let rest = b.get(id_len..).unwrap_or_default();
-    let first = *rest.first().ok_or(Bad::Short)?;
+    let (size, size_len) = vint(b.get(id_len..).unwrap_or_default())?;
+    let unknown = size == (1u64 << (7 * size_len)) - 1;
+    Ok((id, id_len + size_len, (!unknown).then_some(size)))
+}
+
+/// The EBML variable-length integer at the start of `b`: its value with the marker bit
+/// removed, and its length.
+pub(crate) fn vint(b: &[u8]) -> Result<(u64, usize), Bad> {
+    let first = *b.first().ok_or(Bad::Short)?;
     if first == 0 {
         return Err(Bad::Invalid("bad element size"));
     }
-    let size_len = first.leading_zeros() as usize + 1;
-    let tail = rest.get(1..size_len).ok_or(Bad::Short)?;
-    let size = tail
+    let len = first.leading_zeros() as usize + 1;
+    let value = b
+        .get(1..len)
+        .ok_or(Bad::Short)?
         .iter()
-        .fold(u64::from(first) & (0xFF >> size_len), |v, &x| {
+        .fold(u64::from(first) & (0xFF >> len), |v, &x| {
             (v << 8) | u64::from(x)
         });
-    let unknown = size == (1u64 << (7 * size_len)) - 1;
-    Ok((id, id_len + size_len, (!unknown).then_some(size)))
+    Ok((value, len))
 }
 
 /// One child element inside a body that was read.
@@ -552,6 +582,14 @@ struct Child<'a> {
 }
 
 impl Child<'_> {
+    /// The whole element, header included.
+    fn range(&self) -> ByteRange {
+        ByteRange {
+            start: self.at,
+            end: self.body_at.saturating_add(self.body.len() as u64),
+        }
+    }
+
     /// An unsigned integer; an empty element takes the schema's `default`, as EBML says.
     fn uint_or(&self, default: u64) -> Result<u64, Error> {
         if self.body.is_empty() {
@@ -729,6 +767,7 @@ fn track(entry: &Child<'_>) -> Result<Track, Error> {
         language,
         forced,
         default,
+        entry: entry.range(),
     })
 }
 
@@ -798,7 +837,11 @@ fn cues(body: &[u8], base: u64, segment: u64) -> Result<Vec<CuePoint>, Error> {
             }
         }
         let time = time.ok_or_else(|| corrupt(point.at, "CuePoint without CueTime"))?;
-        points.push(CuePoint { time, positions });
+        points.push(CuePoint {
+            time,
+            positions,
+            range: point.range(),
+        });
     }
     Ok(points)
 }

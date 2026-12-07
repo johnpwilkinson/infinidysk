@@ -1528,6 +1528,7 @@ dependencies = [
  "infinidysk-testkit",
  "postcard",
  "serde",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
  "uuid",
  "zstd",

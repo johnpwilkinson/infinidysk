@@ -96,6 +96,10 @@ fn expected_tracks(file: &GeneratedMkv) -> Vec<Track> {
                 .unwrap_or_else(|| "eng".to_owned()),
             forced: t.forced,
             default: t.default,
+            entry: ByteRange {
+                start: t.entry.start,
+                end: t.entry.end,
+            },
         })
         .collect()
 }
@@ -121,10 +125,20 @@ fn check(spec: &MkvSpec) -> (GeneratedMkv, Mkv) {
         .filter(|b| b.cued)
         .map(|b| (b.time, b.track, b.cluster_at, Some(b.relative)))
         .collect();
-    let mut read_cues: Vec<_> = mkv
-        .cues
-        .as_ref()
-        .unwrap()
+    let cues = mkv.cues.as_ref().unwrap();
+    assert_eq!(cues.element.start..cues.element.end, file.cues);
+    let body_at = cues.element.end - cues.body.len() as u64;
+    assert!(body_at > cues.element.start);
+    assert_eq!(
+        cues.body,
+        file.data[usize::try_from(body_at).unwrap()..][..cues.body.len()]
+    );
+    for point in &cues.points {
+        assert!(body_at <= point.range.start && point.range.end <= cues.element.end);
+        assert_eq!(file.data[usize::try_from(point.range.start).unwrap()], 0xBB);
+    }
+    let mut read_cues: Vec<_> = cues
+        .points
         .iter()
         .flat_map(|p| {
             p.positions
@@ -249,7 +263,7 @@ fn subtitle_blocks_not_cued() {
         ..MkvSpec::many_subtitles(34, 1025)
     };
     let (file, mkv) = check(&spec);
-    for point in mkv.cues.as_ref().unwrap() {
+    for point in &mkv.cues.as_ref().unwrap().points {
         assert!(point.positions.iter().all(|p| p.track == 1));
     }
     for track in file
@@ -757,7 +771,8 @@ fn walk_reads_cues_and_tags_before_the_first_cluster() {
             ),
         )
     };
-    let cluster_rel = (tracks.len() + cues(0).len() + tags.len()) as u64;
+    let tracks_len = tracks.len();
+    let cluster_rel = (tracks_len + cues(0).len() + tags.len()) as u64;
     let mut cluster_body = uint_el(TIMESTAMP, 0);
     cluster_body.extend(el(
         SIMPLE_BLOCK,
@@ -776,20 +791,36 @@ fn walk_reads_cues_and_tags_before_the_first_cluster() {
     data.extend(el8(SEGMENT, segment.len() as u64));
     data.extend(segment);
     let cluster_at = segment_data + cluster_rel;
+    // The Cues follow Tracks; their header is a 4-byte ID and a 1-byte size.
+    let cues_at = segment_data + tracks_len as u64;
+    let cues_len = cues(0).len() as u64;
 
     let (mkv, log) = read(&data);
     let mkv = mkv.unwrap();
     assert_eq!(mkv.tracks.len(), 3);
+    let read_cues = mkv.cues.unwrap();
     assert_eq!(
-        mkv.cues,
-        Some(vec![CuePoint {
+        read_cues.element,
+        ByteRange {
+            start: cues_at,
+            end: cues_at + cues_len,
+        }
+    );
+    assert_eq!(read_cues.body, cues(cluster_rel)[5..]);
+    assert_eq!(
+        read_cues.points,
+        vec![CuePoint {
             time: 0,
             positions: vec![CuePosition {
                 track: 1,
                 cluster_at,
                 relative: Some(3),
             }],
-        }])
+            range: ByteRange {
+                start: cues_at + 5,
+                end: cues_at + cues_len,
+            },
+        }]
     );
     assert_eq!(mkv.frames, [(101, 10), (103, 30)].into());
     assert!(

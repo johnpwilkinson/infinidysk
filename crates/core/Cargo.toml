@@ -18,6 +18,7 @@ zstd.workspace = true
 
 [dev-dependencies]
 infinidysk-testkit.workspace = true
+sha2.workspace = true
 
 [lints]
 workspace = true

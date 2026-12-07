@@ -9,6 +9,7 @@ pub mod mkv;
 pub mod name;
 pub mod repair;
 pub mod trace;
+pub mod track_filter;
 pub mod wait;
 
 use std::fmt;

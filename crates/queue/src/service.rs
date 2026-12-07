@@ -804,7 +804,11 @@ impl Queue {
     async fn fail(&self, job: &QueueEntry, started: Instant, reason: String) -> Result<(), Error> {
         tracing::warn!(job = %job.id, %reason, "import failed");
         let history = history(job, started, JobStatus::Failed, Some(reason), None);
-        if self.db.finish_job(&history, &[], &[], &[], &[]).await? {
+        if self
+            .db
+            .finish_job(&history, &[], &[], &[], &[], &[])
+            .await?
+        {
             self.count(FAILED, 1);
             self.count(IMPORT_MS, elapsed_ms(started));
         }
@@ -877,7 +881,7 @@ impl Queue {
             .collect();
         let finished = self
             .db
-            .finish_job(&history, &items, &blobs, &checks, handoffs)
+            .finish_job(&history, &items, &blobs, &checks, &[], handoffs)
             .await;
         if !matches!(finished, Ok(true))
             && let (Some(writer), Some(written)) = (self.handoff.get(), &written)

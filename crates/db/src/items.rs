@@ -267,6 +267,17 @@ impl Db {
         )
     }
 
+    /// The track-filter blob of `item`: what the import worked out for its subtitle
+    /// tracks. `None` when it has none.
+    pub async fn track_filter(&self, item: ItemId) -> Result<Option<Vec<u8>>, Error> {
+        Ok(on!(self, pool => sqlx::query_scalar(
+            "SELECT b.data FROM items i JOIN blobs b ON b.id = i.track_filter_blob WHERE i.id = $1",
+        )
+        .bind(item.0)
+        .fetch_optional(pool)
+        .await?))
+    }
+
     /// A blob's bytes with the generation every write of them advances.
     pub async fn blob_with_generation(&self, id: BlobId) -> Result<Option<(i64, Vec<u8>)>, Error> {
         Ok(

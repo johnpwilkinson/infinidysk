@@ -1186,7 +1186,7 @@ async fn consented(db: &Db, folder: &str) -> Vec<Item> {
     };
     items.extend([dir, file.clone()]);
     assert!(
-        db.finish_job(&history, &items, &[], &[], &[])
+        db.finish_job(&history, &items, &[], &[], &[], &[])
             .await
             .unwrap()
     );

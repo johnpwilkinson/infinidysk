@@ -317,14 +317,17 @@ impl Db {
     }
 
     /// Moves a queued job to history, inserting its output, the first health `checks` of
-    /// its files and the files it was handed off with in the same transaction. `false`,
-    /// writing nothing, when the job is no longer queued (it was removed meanwhile).
+    /// its files, the track-filter blob of each file in `track_filters` (the blob itself
+    /// comes in `blobs`) and the files it was handed off with in the same transaction.
+    /// `false`, writing nothing, when the job is no longer queued (it was removed
+    /// meanwhile).
     pub async fn finish_job(
         &self,
         history: &HistoryEntry,
         items: &[Item],
         blobs: &[(BlobId, &[u8])],
         checks: &[(ItemId, FirstCheck)],
+        track_filters: &[(ItemId, BlobId)],
         handoffs: &[Handoff],
     ) -> Result<bool, Error> {
         let _announcing = self.announcing.read().await;
@@ -336,6 +339,13 @@ impl Db {
                 .await?;
             if let Some((blob, consent)) = queued {
                 insert_history!(tx, history, items, blobs);
+                for (item, blob) in track_filters {
+                    sqlx::query("UPDATE items SET track_filter_blob = $2 WHERE id = $1")
+                        .bind(item.0)
+                        .bind(blob.0)
+                        .execute(&mut *tx)
+                        .await?;
+                }
                 if consent && let Some(dir) = history.download_dir && items.iter().any(|item| item.id == dir) {
                     sqlx::query("UPDATE items SET unread_consent = TRUE WHERE id = $1").bind(dir.0).execute(&mut *tx).await?;
                 }

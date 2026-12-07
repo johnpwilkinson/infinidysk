@@ -832,3 +832,30 @@ fn body_over_the_read_cap_is_refused() {
         "{result:?}"
     );
 }
+
+/// An unknown-size Segment with Tracks and one Cluster whose header is 5 bytes (a 4-byte
+/// ID and a 1-byte size), and the Cluster's absolute offset.
+fn short_cluster_file() -> (Vec<u8>, u64) {
+    let mut data = ebml_header();
+    data.extend(el8(SEGMENT, (1 << 56) - 1)); // unknown size
+    data.extend(el(TRACKS, &entry(1, 101, 1)));
+    let cluster_at = data.len() as u64;
+    let mut cluster_body = uint_el(TIMESTAMP, 0);
+    cluster_body.extend(el(
+        SIMPLE_BLOCK,
+        &[[0x81, 0, 0, 0x80].as_slice(), &[7; 40]].concat(),
+    ));
+    data.extend(el(CLUSTER, &cluster_body));
+    (data, cluster_at)
+}
+
+#[test]
+fn a_short_cluster_header_is_read_without_its_body() {
+    let (data, cluster_at) = short_cluster_file();
+    let (mkv, log) = read(&data);
+    assert_eq!(mkv.unwrap().tracks.len(), 1);
+    assert!(
+        log.iter().all(|r| r.end <= cluster_at + 5),
+        "{log:?} reaches past the 5-byte Cluster header at {cluster_at}"
+    );
+}

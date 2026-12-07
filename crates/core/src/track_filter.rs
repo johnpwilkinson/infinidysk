@@ -167,12 +167,7 @@ fn trim(mkv: &Mkv) -> Result<Patch, NoPatch> {
         .filter(|t| t.kind == TrackKind::Subtitle)
         .map(|t| t.number)
         .collect();
-    if !cues
-        .points
-        .iter()
-        .flat_map(|point| &point.positions)
-        .any(|position| subtitles.contains(&position.track))
-    {
+    if !subtitles.iter().any(|&track| mkv.cue_count(track) > 0) {
         return Err(NoPatch::NoSubtitleCues);
     }
     let edit = trim_cues(cues, &subtitles)?.ok_or(NoPatch::NoSubtitleCues)?;
@@ -357,7 +352,6 @@ fn trim_cues(cues: &Cues, subtitles: &[u64]) -> Result<Option<Edit>, NoPatch> {
             kept.push(Cow::Owned(rewritten));
         }
     }
-    let kept: Vec<&[u8]> = kept.iter().map(AsRef::as_ref).collect();
     cues_edit(cues, &layout, &kept)
 }
 
@@ -379,8 +373,10 @@ fn trim_point(
     }
 
     let mut positions = point.positions.iter();
-    let mut children = Vec::with_capacity(body.len());
-    let mut kept_positions = 0usize;
+    // The old header first; its size field is overwritten once the new body is known.
+    let mut out = Vec::with_capacity(bytes.len());
+    out.extend_from_slice(bytes.get(..header_len).ok_or(BAD)?);
+    let mut kept_any = false;
     let mut pos = 0;
     while pos < body.len() {
         let rest = body.get(pos..).ok_or(BAD)?;
@@ -396,22 +392,22 @@ fn trim_point(
             if subtitles.contains(&position.track) {
                 continue;
             }
-            kept_positions = kept_positions.checked_add(1).ok_or(BAD)?;
+            kept_any = true;
         }
-        children.extend_from_slice(child);
+        out.extend_from_slice(child);
     }
     if positions.next().is_some() {
         return Err(BAD);
     }
-    if kept_positions == 0 {
+    if !kept_any {
         return Ok(None);
     }
     // Shorter than the old body, so it fits the old size field.
-    let size = size_field(children.len() as u64, size_len).ok_or(BAD)?;
-    let mut out = Vec::with_capacity(bytes.len());
-    out.extend_from_slice(bytes.get(..id_len).ok_or(BAD)?);
-    out.extend_from_slice(&size);
-    out.extend_from_slice(&children);
+    let body_len = out.len().checked_sub(header_len).ok_or(BAD)?;
+    let size = size_field(body_len as u64, size_len).ok_or(BAD)?;
+    out.get_mut(id_len..header_len)
+        .ok_or(BAD)?
+        .copy_from_slice(&size);
     Ok(Some(out))
 }
 
@@ -456,10 +452,14 @@ impl CuesLayout {
 /// The edit that overwrites the Cues element with the Cues ID, a size field of the old
 /// one's length, the `kept` points in order, then one Void to the old length. `None` when
 /// they fill the old body exactly; [`NoPatch::CuesGap`] when they leave 1 byte.
-fn cues_edit(cues: &Cues, layout: &CuesLayout, kept: &[&[u8]]) -> Result<Option<Edit>, NoPatch> {
+fn cues_edit(
+    cues: &Cues,
+    layout: &CuesLayout,
+    kept: &[impl AsRef<[u8]>],
+) -> Result<Option<Edit>, NoPatch> {
     let element = cues.element;
     let bad = |reason| corrupt(element.start, reason);
-    let kept_len: usize = kept.iter().map(|bytes| bytes.len()).sum();
+    let kept_len: usize = kept.iter().map(|bytes| bytes.as_ref().len()).sum();
     let gap = cues
         .body
         .len()
@@ -478,7 +478,7 @@ fn cues_edit(cues: &Cues, layout: &CuesLayout, kept: &[&[u8]]) -> Result<Option<
     bytes.extend_from_slice(&CUES.to_be_bytes());
     bytes.extend_from_slice(&size);
     for point in kept {
-        bytes.extend_from_slice(point);
+        bytes.extend_from_slice(point.as_ref());
     }
     bytes.extend(void(gap as u64).ok_or(NoPatch::CuesGap)?);
     Ok(Some(Edit {

@@ -672,6 +672,42 @@ mod tests {
     }
 
     #[test]
+    fn track_filter_v1_wire_bytes_are_pinned() {
+        use crate::track_filter::{Edit, HiddenBlock, Patch};
+        let patch = Outcome::Patch(Patch {
+            hidden: vec![5],
+            edits: vec![Edit {
+                at: 300,
+                bytes: vec![0xEC, 0x80],
+            }],
+            blocks: vec![HiddenBlock {
+                track: 5,
+                cluster_at: 1000,
+                relative: 7,
+            }],
+        });
+        // Variant 0; hidden [5]; edits [(300, [EC 80])]; blocks [(5, 1000, 7)].
+        let patch_payload = vec![0, 1, 5, 1, 0xAC, 0x02, 2, 0xEC, 0x80, 1, 5, 0xE8, 0x07, 7];
+        let no_patch = Outcome::NoPatch {
+            reason: "every subtitle track is kept".into(),
+        };
+        // Variant 1; the reason as a length and its UTF-8 bytes.
+        let mut no_patch_payload = vec![1, 28];
+        no_patch_payload.extend_from_slice(b"every subtitle track is kept");
+        for (outcome, payload) in [(patch, patch_payload), (no_patch, no_patch_payload)] {
+            let bytes = encode(Kind::TrackFilter, 1, &payload).unwrap();
+            assert_eq!(decode_track_filter(&bytes).unwrap(), outcome);
+            assert_eq!(
+                Blob::parse(&encode_track_filter(&outcome).unwrap())
+                    .unwrap()
+                    .expect(Kind::TrackFilter, usize::MAX)
+                    .unwrap(),
+                payload
+            );
+        }
+    }
+
+    #[test]
     fn track_filter_readers_reject_foreign_kinds_and_future_versions() {
         let nzb = encode_nzb(b"<nzb/>").expect("encodes");
         assert!(matches!(

@@ -290,19 +290,11 @@ impl Reader {
                     let end = self.end(&h, self.file_size)?;
                     return self.before_segment(end);
                 }
-                let end = match h.size {
-                    None => self.file_size,
-                    Some(size) => h
-                        .data
-                        .checked_add(size)
-                        .ok_or_else(|| corrupt(pos, "Segment size overflows"))?,
+                let end = if h.size.is_some() {
+                    self.end(&h, self.file_size)?
+                } else {
+                    self.file_size
                 };
-                if end > self.file_size {
-                    return Err(Error::Truncated {
-                        offset: pos,
-                        reason: "the Segment runs past the end of the file",
-                    });
-                }
                 self.segment = ByteRange { start: h.data, end };
                 Ok(Phase::Walk(h.data))
             }
@@ -336,11 +328,9 @@ impl Reader {
                 match id {
                     SEEK_HEAD => {
                         let found = seek_head(bytes, body.start, self.segment.start)?;
-                        self.targets.extend(
-                            found
-                                .into_iter()
-                                .filter(|(id, _)| matches!(*id, SEEK_HEAD | TRACKS | TAGS | CUES)),
-                        );
+                        // Visited in file order; `wanted` drops the IDs not read.
+                        self.targets.extend(found);
+                        self.targets.make_contiguous().sort_by_key(|&(_, at)| at);
                     }
                     TRACKS => self.tracks = Some(tracks(bytes, body.start)?),
                     TAGS => self.frames = Some(tags(bytes, body.start)?),
@@ -538,6 +528,14 @@ struct Child<'a> {
 }
 
 impl Child<'_> {
+    /// An unsigned integer; an empty element takes the schema's `default`, as EBML says.
+    fn uint_or(&self, default: u64) -> Result<u64, Error> {
+        if self.body.is_empty() {
+            return Ok(default);
+        }
+        self.uint()
+    }
+
     fn uint(&self) -> Result<u64, Error> {
         if self.body.len() > 8 {
             return Err(corrupt(self.at, "integer longer than 8 bytes"));
@@ -681,9 +679,8 @@ fn track(entry: &Child<'_>) -> Result<Track, Error> {
             TRACK_NUMBER => number = Some(child.uint()?),
             TRACK_UID => uid = Some(child.uint()?),
             TRACK_TYPE => kind = Some(TrackKind::from_type(child.uint()?)),
-            // An empty element takes its default value, and FlagDefault's is 1.
-            FLAG_DEFAULT => default = child.body.is_empty() || child.uint()? != 0,
-            FLAG_FORCED => forced = child.uint()? != 0,
+            FLAG_DEFAULT => default = child.uint_or(1)? != 0,
+            FLAG_FORCED => forced = child.uint_or(0)? != 0,
             CODEC_ID => codec = child.string(),
             LANGUAGE => language = Some(child.string()),
             LANGUAGE_BCP47 => bcp47 = Some(child.string()),

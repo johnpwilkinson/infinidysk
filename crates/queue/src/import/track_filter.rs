@@ -3,7 +3,7 @@
 //! tracks to hide. The outcome is stored with the file; serving it is not done here.
 //!
 //! The step never fails the import. A file that could not be read (a provider failure, a
-//! missing article) gets no outcome, so a later sweep can try it again.
+//! missing article) is stored with that reason, like any other file with no patch.
 
 use std::sync::Arc;
 
@@ -14,31 +14,31 @@ use infinidysk_core::{ByteRange, media};
 use super::articles::join_all;
 use super::{Error, Job, Output, Volume, failed};
 
-/// Each output's outcome by output index: `None` for a file that is not video and for a
-/// video that could not be read.
+/// Each output's outcome by output index: `None` for a file that is not video.
 pub(super) async fn work_out(job: &Arc<Job>, outputs: &[Output]) -> Vec<Option<Outcome>> {
     join_all(outputs.iter().map(|o| {
         let job = Arc::clone(job);
         let video = o.path.last().and_then(|n| media::kind(n)) == Some(media::Kind::Video);
         let file = video.then(|| Volume::of(o.path.join("/"), &o.meta));
-        async move { outcome(&job, &file?).await }
+        async move { Some(outcome(&job, &file?).await) }
     }))
     .await
 }
 
-/// The outcome of one video file, logged; `None` when it could not be read.
-async fn outcome(job: &Job, file: &Volume) -> Option<Outcome> {
+/// The outcome of one video file, logged.
+async fn outcome(job: &Job, file: &Volume) -> Outcome {
     let name = &file.name;
     let read = match read(job, file).await {
         Ok(read) => read,
         Err(error) => {
+            let reason = format!("the file could not be read: {error}");
             tracing::debug!(
                 target: "infinidysk_queue::import",
                 file = %name,
-                reason = %error,
-                "track filter: could not read the file; nothing stored"
+                reason = %reason,
+                "track filter: no subtitle tracks hidden"
             );
-            return None;
+            return Outcome::NoPatch { reason };
         }
     };
     // A file read whole that is not left alone for its few subtitle tracks has more than
@@ -66,7 +66,7 @@ async fn outcome(job: &Job, file: &Volume) -> Option<Outcome> {
             "track filter: no subtitle tracks hidden"
         ),
     }
-    Some(result.into())
+    result.into()
 }
 
 /// What the Matroska reader makes of `file`. The outer error is a read that failed, which

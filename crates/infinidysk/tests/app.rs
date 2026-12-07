@@ -1372,6 +1372,14 @@ async fn serves_every_api_on_one_port_and_applies_settings_live() {
             .unwrap()
             .iter()
             .any(|entry| entry["name"] == "track-filter"
+                && entry["title"] == "Trim subtitle cue points")
+    );
+    assert!(
+        view["experiments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["name"] == "track-filter-hide"
                 && entry["title"] == "Hide surplus subtitle tracks")
     );
     let mut settings = view["settings"].take();

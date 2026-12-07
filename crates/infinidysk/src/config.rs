@@ -34,7 +34,7 @@ pub use self::arr::{ArrInstance, ArrOptions, ArrProfile};
 pub use self::auth::{Auth, AuthMode, Oidc};
 use self::experiments::known_experiments;
 pub use self::experiments::{EXPERIMENTS, Experiment};
-pub(crate) use self::experiments::{IDLE_MEMORY_TRIM, TRACK_FILTER};
+pub(crate) use self::experiments::{IDLE_MEMORY_TRIM, TRACK_FILTER, TRACK_FILTER_HIDE};
 pub use self::health::{Health, UnownedAction};
 pub use self::imports::{ImportStrategy, Imports, LibraryDir};
 pub use self::maintenance::{

@@ -262,6 +262,34 @@ pub(super) async fn track_filter_blobs_live_and_die_with_their_item(db: &Db, url
     );
     reopened.close().await;
 
+    // Offered to the NZB cleanup as long unreferenced, it stays while its item links it.
+    let offer = "UPDATE blobs SET unreferenced_at = 1 WHERE id = $1";
+    if url.starts_with("sqlite:") {
+        let raw = sqlx::SqlitePool::connect(url).await.expect("open");
+        sqlx::query(offer)
+            .bind(filter.0)
+            .execute(&raw)
+            .await
+            .expect("offer");
+        raw.close().await;
+    } else {
+        let raw = sqlx::PgPool::connect(url).await.expect("open");
+        sqlx::query(offer)
+            .bind(filter.0)
+            .execute(&raw)
+            .await
+            .expect("offer");
+        raw.close().await;
+    }
+    db.set_nzb_retention_days(1);
+    db.delete_expired_nzbs().await.expect("expire");
+    assert_eq!(
+        db.track_filter(clip.id).await.expect("query").as_deref(),
+        Some(&b"filter"[..]),
+        "the cleanup counts the item's link"
+    );
+    db.set_nzb_retention_days(0);
+
     db.delete_item(sidecar.id).await.expect("delete");
     assert_eq!(db.delete_history(&[job.id]).await.expect("delete"), 1);
     db.delete_expired_nzbs().await.expect("expire");

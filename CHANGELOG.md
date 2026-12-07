@@ -1,5 +1,22 @@
 # Changelog
 
+## [2.2.0](https://github.com/infinidysk/infinidysk/compare/v2.1.0...v2.2.0) (2026-12-07)
+
+
+### Features
+
+* **ui:** show what is new after an upgrade ([#2122](https://github.com/infinidysk/infinidysk/issues/2122)) ([faa3ba8](https://github.com/infinidysk/infinidysk/commit/faa3ba8f99fce9dce8d9addf32c613989be5dae6))
+
+
+### Bug Fixes
+
+* **import:** reassigning a file in Sonarr or Radarr no longer breaks its symlink ([#2125](https://github.com/infinidysk/infinidysk/issues/2125)) ([9501845](https://github.com/infinidysk/infinidysk/commit/9501845cacbc8a650853f50700077a64e727b9a5))
+
+
+### Build System
+
+* **yenc:** replace rapidyenc with simd-yenc and remove CMake ([#1976](https://github.com/infinidysk/infinidysk/issues/1976)) ([d3c1035](https://github.com/infinidysk/infinidysk/commit/d3c10356b333e8b24cda7dec44220ef2020ac2e2))
+
 ## [2.1.0](https://github.com/infinidysk/infinidysk/compare/v2.0.0...v2.1.0) (2026-12-06)
 
 

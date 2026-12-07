@@ -6,7 +6,7 @@
 //! [`Step::Need`], and the caller passes their bytes back to [`Reader::next`].
 //!
 //! Besides the reads of [`mkv::Reader`], it asks for the candidate tracks' `TrackEntry`
-//! elements and the `Info` element, both inside the head (usually read already), and for
+//! elements and the `Info` body, both inside the head (usually read already), and for
 //! each block one window from at most 7 bytes before the block to past its start, then
 //! the rest of the block when the window ends inside it. A Cluster header is never read:
 //! `CueRelativePosition` counts from the end of a header 5 to 12 bytes long, so each block
@@ -21,18 +21,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::ByteRange;
-use crate::mkv::{self, Bad, CLUSTER, Mkv, Track, TrackKind, element_header, vint};
+use crate::mkv::{self, Mkv, TRACK_ENTRY, Track, TrackKind, children, cover, element_header, vint};
 
 /// What [`srt_name`] puts in place of `.mkv`.
 pub const SRT_SUFFIX: &str = ".en.srt";
 const VIDEO_SUFFIX: &str = ".mkv";
 const TEXT_CODEC: &str = "S_TEXT/UTF8";
 
-const EBML: u32 = 0x1A45_DFA3;
-const SEGMENT: u32 = 0x1853_8067;
-const INFO: u32 = 0x1549_A966;
 const TIMESTAMP_SCALE: u32 = 0x2A_D7B1;
-const TRACK_ENTRY: u32 = 0xAE;
 const FLAG_HEARING_IMPAIRED: u32 = 0x55AB;
 const CONTENT_ENCODINGS: u32 = 0x6D80;
 const SIMPLE_BLOCK: u32 = 0xA3;
@@ -52,8 +48,6 @@ const CANDIDATES: usize = 8;
 /// Bytes read past the last place a block can start: room for its headers and, for
 /// most cues, the whole block, so its article is not fetched again for the rest.
 const BLOCK_PROBE: u64 = 512;
-/// Room for any element header: a 4-byte ID and an 8-byte size.
-const HEADER_PROBE: u64 = 12;
 /// `Info` bodies larger than this are refused; real ones are a few hundred bytes.
 const INFO_MAX: u64 = 1_000_000;
 /// Subtitle blocks longer than this are refused, so a corrupt or false size cannot make
@@ -161,21 +155,11 @@ pub struct Reader {
 enum Phase {
     Head,
     Choose,
-    Info(Walk),
+    /// Read `TimestampScale` from this `Info` body.
+    Info(ByteRange),
     Locate,
     Read,
     Finished,
-}
-
-/// Where the walk to the `Info` element is.
-#[derive(Debug, Clone, Copy)]
-enum Walk {
-    /// The header of a top-level element before the Segment.
-    Top(u64),
-    /// The header of a top-level element inside the Segment, whose data ends at `end`.
-    Segment { at: u64, end: u64 },
-    /// The `Info` body.
-    Body(ByteRange),
 }
 
 /// One block of the chosen track, where the Cues say it is.
@@ -245,7 +229,7 @@ impl Reader {
                 Phase::Finished => return Err(NoSrt::Unreadable(mkv::Error::Finished)),
                 Phase::Head => self.read_head()?,
                 Phase::Choose => self.choose()?,
-                Phase::Info(walk) => self.info(walk)?,
+                Phase::Info(body) => self.info(body)?,
                 Phase::Locate => self.locate()?,
                 Phase::Read => match self.read_blocks()? {
                     Ok(srt) => return Ok(Ok(srt)),
@@ -306,10 +290,10 @@ impl Reader {
         for track in &candidates {
             let (at, bytes) = covering(&self.have, track.entry)
                 .ok_or_else(|| corrupt(track.entry.start, "TrackEntry not read"))?;
-            flags.push(entry_flags(
-                slice(bytes, at, track.entry)?,
-                track.entry.start,
-            )?);
+            let entry = cover(track.entry, at, bytes).ok_or_else(|| {
+                corrupt(track.entry.start, "bytes passed in do not cover the range")
+            })?;
+            flags.push(entry_flags(entry, track.entry.start)?);
         }
         let plain = candidates
             .iter()
@@ -335,100 +319,26 @@ impl Reader {
         }
         self.track = track.number;
         self.blocks = located(&mkv, track, self.file_size)?;
-        self.phase = Phase::Info(Walk::Top(0));
+        let info = mkv.info.ok_or(NoSrt::NoInfo)?;
+        if info.len() > INFO_MAX {
+            return Err(corrupt(info.start, "Info over its 1 MB read cap"));
+        }
+        self.phase = Phase::Info(info);
         Ok(None)
     }
 
-    /// Walks the top-level elements to `Info` and reads its `TimestampScale`.
-    fn info(&mut self, walk: Walk) -> Result<Option<Vec<ByteRange>>, NoSrt> {
-        let mut walk = walk;
-        loop {
-            match walk {
-                Walk::Top(at) => {
-                    if at >= self.file_size {
-                        return Err(truncated(at, "no Segment after the EBML header"));
-                    }
-                    let Some((id, data, size)) = self.header(at, self.file_size)? else {
-                        self.phase = Phase::Info(walk);
-                        return Ok(Some(vec![self.probe(at, self.file_size)]));
-                    };
-                    walk = if id == SEGMENT {
-                        let end = size.map_or(self.file_size, |size| {
-                            data.saturating_add(size).min(self.file_size)
-                        });
-                        Walk::Segment { at: data, end }
-                    } else {
-                        if at == 0 && id != EBML {
-                            return Err(NoSrt::NotMatroska("no EBML header"));
-                        }
-                        Walk::Top(skip(at, data, size)?)
-                    };
-                }
-                Walk::Segment { at, end } => {
-                    if at >= end {
-                        return Err(NoSrt::NoInfo);
-                    }
-                    let Some((id, data, size)) = self.header(at, end)? else {
-                        self.phase = Phase::Info(walk);
-                        return Ok(Some(vec![self.probe(at, end)]));
-                    };
-                    walk = match id {
-                        CLUSTER => return Err(NoSrt::NoInfo),
-                        INFO => {
-                            let size = size.ok_or_else(|| corrupt(at, "Info of unknown size"))?;
-                            if size > INFO_MAX {
-                                return Err(corrupt(at, "Info over its 1 MB read cap"));
-                            }
-                            let body = ByteRange {
-                                start: data,
-                                end: data.saturating_add(size),
-                            };
-                            if body.end > end {
-                                return Err(truncated(at, "Info runs past the Segment"));
-                            }
-                            Walk::Body(body)
-                        }
-                        _ => Walk::Segment {
-                            at: skip(at, data, size)?,
-                            end,
-                        },
-                    };
-                }
-                Walk::Body(body) => {
-                    let Some((at, bytes)) = covering(&self.have, body) else {
-                        self.phase = Phase::Info(walk);
-                        return Ok(Some(vec![body]));
-                    };
-                    self.scale = timestamp_scale(slice(bytes, at, body)?, body.start)?;
-                    // The head is done with; only block bytes come from here on.
-                    self.have.clear();
-                    self.phase = Phase::Locate;
-                    return Ok(None);
-                }
-            }
-        }
-    }
-
-    /// The element header at `at`, from the bytes passed in: ID, data start and size
-    /// (`None`: unknown). `None` when more bytes are needed.
-    fn header(&self, at: u64, end: u64) -> Result<Option<(u32, u64, Option<u64>)>, NoSrt> {
-        let bytes = from(&self.have, at).unwrap_or_default();
-        match element_header(bytes) {
-            Ok((id, len, size)) => Ok(Some((id, at.saturating_add(len as u64), size))),
-            Err(Bad::Short) if bytes.len() as u64 >= self.probe(at, end).len() => {
-                Err(truncated(at, "the file ends inside an element header"))
-            }
-            Err(Bad::Short) => Ok(None),
-            Err(Bad::Invalid(reason)) => Err(corrupt(at, reason)),
-        }
-    }
-
-    /// The bytes that hold any header starting at `at`, cut at `end`.
-    fn probe(&self, at: u64, end: u64) -> ByteRange {
-        ByteRange {
-            start: at,
-            end: at.saturating_add(HEADER_PROBE).min(end).min(self.file_size),
-        }
+    /// Reads `TimestampScale` from the `Info` body `body`.
+    fn info(&mut self, body: ByteRange) -> Result<Option<Vec<ByteRange>>, NoSrt> {
+        let Some((at, bytes)) = covering(&self.have, body) else {
+            return Ok(Some(vec![body]));
+        };
+        let bytes = cover(body, at, bytes)
+            .ok_or_else(|| corrupt(body.start, "bytes passed in do not cover the range"))?;
+        self.scale = timestamp_scale(bytes, body.start)?;
+        // The head is done with; only block bytes come from here on.
+        self.have.clear();
+        self.phase = Phase::Locate;
+        Ok(None)
     }
 
     /// Finds each block among its candidate starts.
@@ -606,9 +516,13 @@ fn entry_flags(bytes: &[u8], at: u64) -> Result<EntryFlags, NoSrt> {
         hearing_impaired: false,
         encoded: false,
     };
-    for (id, body) in children(bytes.get(len..).unwrap_or_default(), at)? {
-        match id {
-            FLAG_HEARING_IMPAIRED => flags.hearing_impaired = uint(body, at)? != 0,
+    let body = bytes.get(len..).unwrap_or_default();
+    for child in children(body, at.saturating_add(len as u64)) {
+        let child = child.map_err(NoSrt::Unreadable)?;
+        match child.id {
+            FLAG_HEARING_IMPAIRED => {
+                flags.hearing_impaired = child.uint().map_err(NoSrt::Unreadable)? != 0;
+            }
             CONTENT_ENCODINGS => flags.encoded = true,
             _ => {}
         }
@@ -619,13 +533,10 @@ fn entry_flags(bytes: &[u8], at: u64) -> Result<EntryFlags, NoSrt> {
 /// `TimestampScale` from the `Info` body `bytes`.
 fn timestamp_scale(bytes: &[u8], at: u64) -> Result<u64, NoSrt> {
     let mut scale = DEFAULT_SCALE;
-    for (id, body) in children(bytes, at)? {
-        if id == TIMESTAMP_SCALE {
-            scale = if body.is_empty() {
-                DEFAULT_SCALE
-            } else {
-                uint(body, at)?
-            };
+    for child in children(bytes, at) {
+        let child = child.map_err(NoSrt::Unreadable)?;
+        if child.id == TIMESTAMP_SCALE {
+            scale = child.uint_or(DEFAULT_SCALE).map_err(NoSrt::Unreadable)?;
         }
     }
     if scale == 0 {
@@ -779,10 +690,11 @@ fn frame(element: &[u8], at: u64) -> Result<(u64, &[u8]), NoSrt> {
     } else {
         let mut block = None;
         let mut duration = None;
-        for (id, child) in children(body, at)? {
-            match id {
-                BLOCK if block.is_none() => block = Some(child),
-                BLOCK_DURATION => duration = Some(uint(child, at)?),
+        for child in children(body, at.saturating_add(header as u64)) {
+            let child = child.map_err(NoSrt::Unreadable)?;
+            match child.id {
+                BLOCK if block.is_none() => block = Some(child.body),
+                BLOCK_DURATION => duration = Some(child.uint().map_err(NoSrt::Unreadable)?),
                 _ => {}
             }
         }
@@ -802,54 +714,6 @@ fn frame(element: &[u8], at: u64) -> Result<(u64, &[u8]), NoSrt> {
     Ok((duration, block.get(len + 3..).unwrap_or_default()))
 }
 
-/// The child elements of a master element's body at offset `at`, as (ID, body).
-fn children(mut body: &[u8], at: u64) -> Result<Vec<(u32, &[u8])>, NoSrt> {
-    let mut out = Vec::new();
-    while !body.is_empty() {
-        let (id, header, size) =
-            element_header(body).map_err(|_| corrupt(at, "bad child element header"))?;
-        let size = size.ok_or_else(|| corrupt(at, "unknown size inside a master element"))?;
-        let end = usize::try_from(size)
-            .ok()
-            .and_then(|size| header.checked_add(size))
-            .filter(|&end| end <= body.len())
-            .ok_or_else(|| corrupt(at, "child runs past its parent's end"))?;
-        out.push((id, body.get(header..end).unwrap_or_default()));
-        body = body.get(end..).unwrap_or_default();
-    }
-    Ok(out)
-}
-
-fn uint(body: &[u8], at: u64) -> Result<u64, NoSrt> {
-    if body.len() > 8 {
-        return Err(corrupt(at, "integer longer than 8 bytes"));
-    }
-    Ok(body.iter().fold(0u64, |v, &x| (v << 8) | u64::from(x)))
-}
-
-/// The end of the known-size element whose data starts at `data`.
-fn skip(at: u64, data: u64, size: Option<u64>) -> Result<u64, NoSrt> {
-    let size = size.ok_or_else(|| corrupt(at, "unknown size outside a Cluster"))?;
-    data.checked_add(size)
-        .ok_or_else(|| corrupt(at, "element size overflows"))
-}
-
-/// The bytes of `range` from `bytes`, which start at `at`.
-fn slice(bytes: &[u8], at: u64, range: ByteRange) -> Result<&[u8], NoSrt> {
-    let start = range
-        .start
-        .checked_sub(at)
-        .and_then(|s| usize::try_from(s).ok());
-    let end = range
-        .end
-        .checked_sub(at)
-        .and_then(|e| usize::try_from(e).ok());
-    start
-        .zip(end)
-        .and_then(|(start, end)| bytes.get(start..end))
-        .ok_or_else(|| corrupt(range.start, "bytes passed in do not cover the range"))
-}
-
 /// A buffer passed in that covers `range`, as (its start, its bytes).
 fn covering(have: &BTreeMap<u64, Vec<u8>>, range: ByteRange) -> Option<(u64, &[u8])> {
     if range.is_empty() {
@@ -859,13 +723,6 @@ fn covering(have: &BTreeMap<u64, Vec<u8>>, range: ByteRange) -> Option<(u64, &[u
         .rev()
         .find(|(at, bytes)| at.saturating_add(bytes.len() as u64) >= range.end)
         .map(|(at, bytes)| (*at, bytes.as_slice()))
-}
-
-/// The most bytes passed in from `at` on, in one buffer.
-fn from(have: &BTreeMap<u64, Vec<u8>>, at: u64) -> Option<&[u8]> {
-    have.range(..=at)
-        .filter_map(|(start, bytes)| bytes.get(usize::try_from(at - start).ok()?..))
-        .max_by_key(|bytes| bytes.len())
 }
 
 /// The buffer passed in for exactly `range`, or a longer one from its start.
@@ -1021,6 +878,7 @@ mod tests {
                     point(2000, positions),
                 ],
             }),
+            info: None,
         };
         // Another track's cue without a position does not matter.
         let blocks = located(

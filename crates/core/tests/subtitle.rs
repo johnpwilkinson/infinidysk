@@ -1,13 +1,11 @@
 //! The SRT reader against generated files whose content is recorded.
 #![allow(clippy::unwrap_used)] // Test helpers outside `#[test]` fns; panics are the assertions.
 
-use std::fmt::Write as _;
 use std::ops::Range;
 
 use infinidysk_core::ByteRange;
 use infinidysk_core::subtitle::{NoSrt, Reader, Srt, Step};
-use infinidysk_testkit::mkv::CLUSTER_HEADER;
-use infinidysk_testkit::{GeneratedMkv, MkvSpec, SubtitleSpec};
+use infinidysk_testkit::{MkvSpec, SubtitleSpec};
 
 /// Serves each range the reader asks for from `data`, and logs it.
 fn read(data: &[u8]) -> (Result<Srt, NoSrt>, Vec<ByteRange>) {
@@ -37,24 +35,6 @@ fn read(data: &[u8]) -> (Result<Srt, NoSrt>, Vec<ByteRange>) {
     panic!("the reader never finished");
 }
 
-/// What the head, Tags and Cues reads may touch: up to the end of the first Cluster's
-/// header (the Matroska reader stops there), the Tags and the Cues.
-fn index(file: &GeneratedMkv) -> Vec<Range<u64>> {
-    let mut ranges = vec![0..file.clusters.start + CLUSTER_HEADER, file.cues.clone()];
-    ranges.extend(file.tags.clone());
-    ranges
-}
-
-/// Each block of `track` from 7 bytes before it to its end, or to 512 bytes past the last
-/// place it could start (behind a 12-byte Cluster header) when that is further.
-fn windows(file: &GeneratedMkv, track: u64) -> Vec<Range<u64>> {
-    file.blocks
-        .iter()
-        .filter(|b| b.track == track)
-        .map(|b| b.at - 7..(b.at + b.len).max(b.cluster_at + CLUSTER_HEADER + b.relative + 512))
-        .collect()
-}
-
 /// Every range in `log` lies inside one of `allowed`.
 fn assert_within(log: &[ByteRange], allowed: &[Range<u64>]) {
     for range in log {
@@ -64,51 +44,6 @@ fn assert_within(log: &[ByteRange], allowed: &[Range<u64>]) {
                 .any(|a| a.start <= range.start && range.end <= a.end),
             "{range:?} read outside the allowed ranges"
         );
-    }
-}
-
-fn ms(ms: u64) -> String {
-    format!(
-        "{:02}:{:02}:{:02},{:03}",
-        ms / 3_600_000,
-        ms / 60_000 % 60,
-        ms / 1000 % 60,
-        ms % 1000
-    )
-}
-
-/// The SRT the generator's record gives for `track`.
-fn expected(file: &GeneratedMkv, track: u64) -> String {
-    let mut blocks: Vec<_> = file.blocks.iter().filter(|b| b.track == track).collect();
-    blocks.sort_by_key(|b| (b.time, b.at));
-    let mut srt = String::new();
-    for (n, block) in blocks.iter().enumerate() {
-        let text = std::str::from_utf8(
-            &file.data[usize::try_from(block.payload_start).unwrap()
-                ..usize::try_from(block.payload_end).unwrap()],
-        )
-        .unwrap();
-        // Block times are in timestamp units; the SRT counts ms.
-        let in_ms = |units: u64| units * file.timestamp_scale / 1_000_000;
-        let end = block.time + block.duration.unwrap();
-        write!(
-            srt,
-            "{}\n{} --> {}\n{text}\n\n",
-            n + 1,
-            ms(in_ms(block.time)),
-            ms(in_ms(end))
-        )
-        .unwrap();
-    }
-    srt
-}
-
-fn spec(subtitles: Vec<SubtitleSpec>) -> MkvSpec {
-    MkvSpec {
-        clusters: 30,
-        subtitles,
-        text_subtitles: true,
-        ..MkvSpec::many_subtitles(0, 1025)
     }
 }
 
@@ -122,9 +57,9 @@ fn chooses(spec: &MkvSpec, track: u64) -> Srt {
     let blocks = file.blocks.iter().filter(|b| b.track == track).count();
     assert!(blocks > 6, "the file has blocks to read");
     assert_eq!(srt.entries, blocks);
-    assert_eq!(srt.text, expected(&file, track));
-    let mut allowed = index(&file);
-    allowed.extend(windows(&file, track));
+    assert_eq!(srt.text, file.srt(track));
+    let mut allowed = file.index_reads();
+    allowed.extend(file.block_windows(track));
     assert_within(&log, &allowed);
     srt
 }
@@ -134,13 +69,13 @@ fn refuses(spec: &MkvSpec, reason: &NoSrt) {
     let file = spec.generate();
     let (srt, log) = read(&file.data);
     assert_eq!(srt.as_ref().err(), Some(reason));
-    assert_within(&log, &index(&file));
+    assert_within(&log, &file.index_reads());
 }
 
 #[test]
 fn the_english_track_among_others_becomes_the_srt() {
     let srt = chooses(
-        &spec(vec![
+        &MkvSpec::text_subtitles(vec![
             SubtitleSpec::new(Some("ger"), Some("de"), false),
             SubtitleSpec::new(Some("eng"), Some("en"), false),
             SubtitleSpec::new(Some("fre"), Some("fr"), false),
@@ -154,14 +89,14 @@ fn the_english_track_among_others_becomes_the_srt() {
 #[test]
 fn english_is_eng_or_en_in_any_case() {
     chooses(
-        &spec(vec![
+        &MkvSpec::text_subtitles(vec![
             SubtitleSpec::new(Some("ger"), None, false),
             SubtitleSpec::new(None, Some("EN"), false),
         ]),
         4,
     );
     chooses(
-        &spec(vec![
+        &MkvSpec::text_subtitles(vec![
             SubtitleSpec::new(Some("ENG"), None, false),
             SubtitleSpec::new(Some("ger"), None, false),
         ]),
@@ -169,7 +104,7 @@ fn english_is_eng_or_en_in_any_case() {
     );
     // `en-GB` is not one of the two.
     refuses(
-        &spec(vec![SubtitleSpec::new(Some("eng"), Some("en-GB"), false)]),
+        &MkvSpec::text_subtitles(vec![SubtitleSpec::new(Some("eng"), Some("en-GB"), false)]),
         &NoSrt::NoEnglishText,
     );
 }
@@ -177,7 +112,7 @@ fn english_is_eng_or_en_in_any_case() {
 #[test]
 fn of_two_english_tracks_the_unforced_one_is_read() {
     chooses(
-        &spec(vec![
+        &MkvSpec::text_subtitles(vec![
             SubtitleSpec::new(Some("eng"), Some("en"), true),
             SubtitleSpec::new(Some("eng"), Some("en"), false),
             SubtitleSpec::new(Some("ger"), Some("de"), false),
@@ -189,7 +124,7 @@ fn of_two_english_tracks_the_unforced_one_is_read() {
 #[test]
 fn forced_and_hearing_impaired_tracks_give_way_to_a_plain_one() {
     chooses(
-        &spec(vec![
+        &MkvSpec::text_subtitles(vec![
             SubtitleSpec::new(Some("eng"), Some("en"), true),
             SubtitleSpec::new(Some("eng"), Some("en"), false).hearing_impaired(),
             SubtitleSpec::new(Some("eng"), Some("en"), false),
@@ -201,7 +136,7 @@ fn forced_and_hearing_impaired_tracks_give_way_to_a_plain_one() {
 #[test]
 fn without_a_plain_english_track_the_first_is_read() {
     chooses(
-        &spec(vec![
+        &MkvSpec::text_subtitles(vec![
             SubtitleSpec::new(Some("ger"), Some("de"), false),
             SubtitleSpec::new(Some("eng"), Some("en"), true),
             SubtitleSpec::new(Some("eng"), Some("en"), false).hearing_impaired(),
@@ -213,19 +148,19 @@ fn without_a_plain_english_track_the_first_is_read() {
 #[test]
 fn a_file_without_an_english_text_track_gets_none() {
     refuses(
-        &spec(vec![
+        &MkvSpec::text_subtitles(vec![
             SubtitleSpec::new(Some("ger"), Some("de"), false),
             SubtitleSpec::new(Some("fre"), Some("fr"), false),
         ]),
         &NoSrt::NoEnglishText,
     );
-    refuses(&spec(Vec::new()), &NoSrt::NoEnglishText);
+    refuses(&MkvSpec::text_subtitles(Vec::new()), &NoSrt::NoEnglishText);
 }
 
 #[test]
 fn english_only_as_images_gets_none() {
     refuses(
-        &spec(vec![
+        &MkvSpec::text_subtitles(vec![
             SubtitleSpec::new(Some("eng"), Some("en"), false).codec("S_HDMV/PGS"),
             SubtitleSpec::new(Some("ger"), Some("de"), false),
         ]),
@@ -237,7 +172,7 @@ fn english_only_as_images_gets_none() {
 fn cues_that_miss_blocks_get_none_and_read_no_block() {
     let spec = MkvSpec {
         uncued_subtitle_clusters: vec![2, 5],
-        ..spec(vec![
+        ..MkvSpec::text_subtitles(vec![
             SubtitleSpec::new(Some("eng"), Some("en"), false),
             SubtitleSpec::new(Some("ger"), Some("de"), false),
         ])
@@ -264,7 +199,7 @@ fn cues_that_miss_blocks_get_none_and_read_no_block() {
 fn uncued_subtitles_get_none() {
     let spec = MkvSpec {
         cue_subtitles: false,
-        ..spec(vec![SubtitleSpec::new(Some("eng"), Some("en"), false)])
+        ..MkvSpec::text_subtitles(vec![SubtitleSpec::new(Some("eng"), Some("en"), false)])
     };
     let frames = spec
         .generate()
@@ -286,7 +221,7 @@ fn uncued_subtitles_get_none() {
 fn without_statistics_tags_the_blocks_cannot_be_counted() {
     let spec = MkvSpec {
         statistics: false,
-        ..spec(vec![SubtitleSpec::new(Some("eng"), Some("en"), false)])
+        ..MkvSpec::text_subtitles(vec![SubtitleSpec::new(Some("eng"), Some("en"), false)])
     };
     refuses(&spec, &NoSrt::NoFrameCount { track: 3 });
 }
@@ -300,7 +235,8 @@ fn a_file_that_is_not_matroska_gets_none() {
 
 #[test]
 fn a_block_moved_from_where_the_cues_point_gives_none() {
-    let file = spec(vec![SubtitleSpec::new(Some("eng"), Some("en"), false)]).generate();
+    let file =
+        MkvSpec::text_subtitles(vec![SubtitleSpec::new(Some("eng"), Some("en"), false)]).generate();
     let block = *file.blocks.iter().find(|b| b.track == 3).unwrap();
     // The block's ID becomes a Void: no candidate is a block of the track.
     let mut data = file.data;
@@ -319,7 +255,7 @@ fn a_two_hour_track_is_read_whole() {
     // Its many small Clusters give some subtitle blocks a second, false candidate.
     let spec = MkvSpec {
         clusters: 3600,
-        ..spec(vec![SubtitleSpec::new(Some("eng"), Some("en"), false)])
+        ..MkvSpec::text_subtitles(vec![SubtitleSpec::new(Some("eng"), Some("en"), false)])
     };
     chooses(&spec, 3);
 }
@@ -327,7 +263,7 @@ fn a_two_hour_track_is_read_whole() {
 #[test]
 fn an_encoded_english_track_gets_none_and_reads_no_block() {
     refuses(
-        &spec(vec![
+        &MkvSpec::text_subtitles(vec![
             SubtitleSpec::new(Some("ger"), Some("de"), false),
             SubtitleSpec::new(Some("eng"), Some("en"), false).encoded(),
         ]),
@@ -335,7 +271,7 @@ fn an_encoded_english_track_gets_none_and_reads_no_block() {
     );
     // Only the chosen track's encoding counts: a forced one passed over may have one.
     chooses(
-        &spec(vec![
+        &MkvSpec::text_subtitles(vec![
             SubtitleSpec::new(Some("eng"), Some("en"), true).encoded(),
             SubtitleSpec::new(Some("eng"), Some("en"), false),
         ]),
@@ -348,7 +284,7 @@ fn times_are_read_in_the_files_timestamp_scale() {
     // 0.1 ms units: a reader that took them as ms would write ten times later.
     let spec = MkvSpec {
         timestamp_scale: 100_000,
-        ..spec(vec![SubtitleSpec::new(Some("eng"), Some("en"), false)])
+        ..MkvSpec::text_subtitles(vec![SubtitleSpec::new(Some("eng"), Some("en"), false)])
     };
     let file = spec.generate();
     assert!(file.blocks.iter().any(|b| b.time > 0 && b.time % 10 == 0));
@@ -361,7 +297,7 @@ fn blocks_are_found_behind_4_byte_cluster_sizes() {
     chooses(
         &MkvSpec {
             cluster_size_widths: vec![4],
-            ..spec(vec![SubtitleSpec::new(Some("eng"), Some("en"), false)])
+            ..MkvSpec::text_subtitles(vec![SubtitleSpec::new(Some("eng"), Some("en"), false)])
         },
         3,
     );
@@ -372,7 +308,7 @@ fn blocks_are_found_behind_cluster_sizes_of_mixed_widths() {
     chooses(
         &MkvSpec {
             cluster_size_widths: vec![2, 8, 4, 4, 2],
-            ..spec(vec![
+            ..MkvSpec::text_subtitles(vec![
                 SubtitleSpec::new(Some("ger"), Some("de"), false),
                 SubtitleSpec::new(Some("eng"), Some("en"), false),
             ])

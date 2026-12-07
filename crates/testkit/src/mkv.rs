@@ -8,6 +8,7 @@
 //! reader's view of the file with what is really in it.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::ops::Range;
 
 const EBML: u32 = 0x1A45_DFA3;
@@ -211,6 +212,18 @@ const OTHER_LANGUAGES: &[(&str, &str)] = &[
 ];
 
 impl MkvSpec {
+    /// The SRT tests' file: `subtitles` as text tracks over 30 clusters, seed 1025, every
+    /// subtitle block cued, statistics tags written.
+    #[must_use]
+    pub fn text_subtitles(subtitles: Vec<SubtitleSpec>) -> Self {
+        Self {
+            clusters: 30,
+            subtitles,
+            text_subtitles: true,
+            ..Self::many_subtitles(0, 1025)
+        }
+    }
+
     /// `count` subtitle tracks over 6 clusters, every subtitle block cued, statistics
     /// tags written: English first, then a forced English track, then other languages.
     /// Every track carries both language elements, as mkvmerge writes them.
@@ -575,6 +588,76 @@ pub struct GeneratedMkv {
     pub timestamp_scale: u64,
 }
 
+/// Bytes an SRT reader reads past the last place a block can start (behind a 12-byte
+/// Cluster header): `BLOCK_PROBE` of `infinidysk_core::subtitle`.
+const SRT_BLOCK_PROBE: u64 = 512;
+
+impl GeneratedMkv {
+    /// What the head, Tags and Cues reads may touch: up to the end of the first Cluster's
+    /// header (the Matroska reader stops there), the Tags and the Cues.
+    #[must_use]
+    pub fn index_reads(&self) -> Vec<Range<u64>> {
+        let mut ranges = vec![0..self.clusters.start + CLUSTER_HEADER, self.cues.clone()];
+        ranges.extend(self.tags.clone());
+        ranges
+    }
+
+    /// Each block of `track` from 7 bytes before it to its end, or to
+    /// [`SRT_BLOCK_PROBE`] bytes past the last place it could start (behind a 12-byte
+    /// Cluster header) when that is further.
+    #[must_use]
+    pub fn block_windows(&self, track: u64) -> Vec<Range<u64>> {
+        self.blocks
+            .iter()
+            .filter(|b| b.track == track)
+            .map(|b| {
+                b.at - 7
+                    ..(b.at + b.len)
+                        .max(b.cluster_at + CLUSTER_HEADER + b.relative + SRT_BLOCK_PROBE)
+            })
+            .collect()
+    }
+
+    /// The SRT the record gives for `track`: its blocks in time order, each from its time
+    /// for its duration, with its frame as text.
+    #[must_use]
+    pub fn srt(&self, track: u64) -> String {
+        let mut blocks: Vec<_> = self.blocks.iter().filter(|b| b.track == track).collect();
+        blocks.sort_by_key(|b| (b.time, b.at));
+        // Block times are in timestamp units; the SRT counts ms.
+        let in_ms = |units: u64| units * self.timestamp_scale / DEFAULT_TIMESTAMP_SCALE;
+        let mut srt = String::new();
+        for (n, block) in blocks.iter().enumerate() {
+            let at = |offset: u64| usize::try_from(offset).unwrap_or(usize::MAX);
+            let frame = self
+                .data
+                .get(at(block.payload_start)..at(block.payload_end))
+                .unwrap_or_default();
+            let end = block.time + block.duration.unwrap_or_default();
+            let _ = write!(
+                srt,
+                "{}\n{} --> {}\n{}\n\n",
+                n + 1,
+                srt_time(in_ms(block.time)),
+                srt_time(in_ms(end)),
+                String::from_utf8_lossy(frame)
+            );
+        }
+        srt
+    }
+}
+
+/// `ms` as SRT writes it: `HH:MM:SS,mmm`.
+fn srt_time(ms: u64) -> String {
+    format!(
+        "{:02}:{:02}:{:02},{:03}",
+        ms / 3_600_000,
+        ms / 60_000 % 60,
+        ms / 1000 % 60,
+        ms % 1000
+    )
+}
+
 /// One track as written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackRecord {
@@ -821,13 +904,7 @@ fn sized(n: u64, width: usize) -> Option<Vec<u8>> {
     if !(1..=8).contains(&width) || n >= (1 << (7 * width)) - 1 {
         return None;
     }
-    let marker = 1u64 << (7 * width);
-    let bytes = if width == 8 {
-        size8(n).to_vec()
-    } else {
-        (n | marker).to_be_bytes()[8 - width..].to_vec()
-    };
-    Some(bytes)
+    Some((n | (1u64 << (7 * width))).to_be_bytes()[8 - width..].to_vec())
 }
 
 /// An 8-byte EBML size, as mkvmerge writes for Segment and Cluster.

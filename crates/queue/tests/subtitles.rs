@@ -14,7 +14,6 @@ use infinidysk_db::{Db, HealthState, HealthStatus, Item, JobStatus, Recheck, Sub
 use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
 use infinidysk_queue::{Queue, Submission};
 use infinidysk_stream::Budget;
-use infinidysk_testkit::mkv::CLUSTER_HEADER;
 use infinidysk_testkit::{Article, GeneratedMkv, LoopbackServer, MkvSpec, SubtitleSpec, post};
 use infinidysk_vfs::{Delivery, Node, Origin, Vfs};
 use tokio::io::AsyncReadExt as _;
@@ -177,24 +176,6 @@ fn articles_over(posted: &Posted, ranges: &[Range<u64>]) -> BTreeSet<String> {
         .collect()
 }
 
-/// The head through the first Cluster's header (where the Matroska reader stops), the
-/// Tags and the Cues.
-fn index(file: &GeneratedMkv) -> Vec<Range<u64>> {
-    let mut ranges = vec![0..file.clusters.start + CLUSTER_HEADER, file.cues.clone()];
-    ranges.extend(file.tags.clone());
-    ranges
-}
-
-/// Each block of `track` from 7 bytes before it to its end, or to 512 bytes past the last
-/// place it could start (behind a 12-byte Cluster header) when that is further.
-fn windows(file: &GeneratedMkv, track: u64) -> Vec<Range<u64>> {
-    file.blocks
-        .iter()
-        .filter(|b| b.track == track)
-        .map(|b| b.at - 7..(b.at + b.len).max(b.cluster_at + CLUSTER_HEADER + b.relative + 512))
-        .collect()
-}
-
 /// Bytes of the bodies `served` fetched, counting each fetch.
 fn fetched(posted: &Posted, served: &[String]) -> u64 {
     served
@@ -211,42 +192,6 @@ fn fetched(posted: &Posted, served: &[String]) -> u64 {
                 .min(posted.file.data.len() - index * posted.article) as u64
         })
         .sum()
-}
-
-fn ms(ms: u64) -> String {
-    format!(
-        "{:02}:{:02}:{:02},{:03}",
-        ms / 3_600_000,
-        ms / 60_000 % 60,
-        ms / 1000 % 60,
-        ms % 1000
-    )
-}
-
-/// The SRT the generator's record gives for `track`.
-fn expected(file: &GeneratedMkv, track: u64) -> String {
-    let mut blocks: Vec<_> = file.blocks.iter().filter(|b| b.track == track).collect();
-    blocks.sort_by_key(|b| (b.time, b.at));
-    let mut srt = String::new();
-    for (n, block) in blocks.iter().enumerate() {
-        let text = std::str::from_utf8(
-            &file.data[usize::try_from(block.payload_start).unwrap()
-                ..usize::try_from(block.payload_end).unwrap()],
-        )
-        .unwrap();
-        // Block times are in timestamp units; the SRT counts ms.
-        let in_ms = |units: u64| units * file.timestamp_scale / 1_000_000;
-        let end = block.time + block.duration.unwrap();
-        write!(
-            srt,
-            "{}\n{} --> {}\n{text}\n\n",
-            n + 1,
-            ms(in_ms(block.time)),
-            ms(in_ms(end))
-        )
-        .unwrap();
-    }
-    srt
 }
 
 fn vfs(db: &Db, subtitles: bool) -> Vfs {
@@ -286,17 +231,8 @@ async fn stored(db: &Db, subtitle: Subtitle) -> Vec<u8> {
     blob::decode_subtitle(&db.blob(subtitle.blob).await.unwrap().unwrap()).unwrap()
 }
 
-fn spec(subtitles: Vec<SubtitleSpec>) -> MkvSpec {
-    MkvSpec {
-        clusters: 30,
-        subtitles,
-        text_subtitles: true,
-        ..MkvSpec::many_subtitles(0, 1025)
-    }
-}
-
 fn english_and_others() -> MkvSpec {
-    spec(vec![
+    MkvSpec::text_subtitles(vec![
         SubtitleSpec::new(Some("ger"), Some("de"), false),
         SubtitleSpec::new(Some("eng"), Some("en"), false),
         SubtitleSpec::new(Some("fre"), Some("fr"), false),
@@ -312,15 +248,15 @@ async fn the_english_track_is_stored_listed_and_read_from_its_own_blocks() {
 
     // Stored with the video.
     let subtitle = db.subtitle(on.video.id).await.unwrap().unwrap();
-    let srt = expected(&posted.file, 4);
+    let srt = posted.file.srt(4);
     assert_eq!(String::from_utf8(stored(db, subtitle).await).unwrap(), srt);
     assert_eq!(subtitle.size, srt.len() as u64);
 
     // Only the head, Tags, Cues and the chosen track's blocks were read beyond what the
     // import reads anyway.
     let mut allowed: BTreeSet<String> = baseline.served.iter().cloned().collect();
-    let mut ranges = index(&posted.file);
-    ranges.extend(windows(&posted.file, 4));
+    let mut ranges = posted.file.index_reads();
+    ranges.extend(posted.file.block_windows(4));
     allowed.extend(articles_over(&posted, &ranges));
     for id in &on.served {
         assert!(
@@ -426,7 +362,7 @@ async fn gets_none(spec: &MkvSpec) {
     assert_eq!(names(&vfs, "/content/tv/job").await, ["job.mkv"]);
     assert!(vfs.lookup(SRT).await.unwrap().is_none());
     let mut allowed: BTreeSet<String> = baseline.served.iter().cloned().collect();
-    allowed.extend(articles_over(&posted, &index(&posted.file)));
+    allowed.extend(articles_over(&posted, &posted.file.index_reads()));
     for id in &on.served {
         assert!(allowed.contains(id), "{id} was fetched for no SRT");
     }
@@ -434,7 +370,7 @@ async fn gets_none(spec: &MkvSpec) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_without_english_text_imports_without_an_srt() {
-    gets_none(&spec(vec![
+    gets_none(&MkvSpec::text_subtitles(vec![
         SubtitleSpec::new(Some("ger"), Some("de"), false),
         SubtitleSpec::new(Some("eng"), Some("en"), false).codec("S_HDMV/PGS"),
     ]))
@@ -489,14 +425,14 @@ async fn a_two_hour_track_is_read_whole() {
     // 3,600 clusters of 2 s: two hours, about one subtitle every 4 s.
     let spec = MkvSpec {
         clusters: 3600,
-        ..spec(vec![SubtitleSpec::new(Some("eng"), Some("en"), false)])
+        ..MkvSpec::text_subtitles(vec![SubtitleSpec::new(Some("eng"), Some("en"), false)])
     };
     let posted = posted(&spec, 1024);
     let on = import(&posted, true).await;
     let subtitle = on.db.subtitle(on.video.id).await.unwrap().unwrap();
     let srt = String::from_utf8(stored(&on.db, subtitle).await).unwrap();
     let blocks = posted.file.blocks.iter().filter(|b| b.track == 3).count();
-    assert_eq!(srt, expected(&posted.file, 3));
+    assert_eq!(srt, posted.file.srt(3));
     assert_eq!(srt.matches(" --> ").count(), blocks);
     let size = posted.file.data.len() as u64;
     let bytes = fetched(&posted, &on.served);
@@ -653,7 +589,7 @@ async fn the_srt_link_goes_with_the_jobs_history() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn of_two_english_tracks_the_unforced_one_is_stored() {
-    let spec = spec(vec![
+    let spec = MkvSpec::text_subtitles(vec![
         SubtitleSpec::new(Some("eng"), Some("en"), true),
         SubtitleSpec::new(Some("eng"), Some("en"), false),
     ]);
@@ -661,6 +597,6 @@ async fn of_two_english_tracks_the_unforced_one_is_stored() {
     let on = import(&posted, true).await;
     let subtitle = on.db.subtitle(on.video.id).await.unwrap().unwrap();
     let srt = String::from_utf8(stored(&on.db, subtitle).await).unwrap();
-    assert_eq!(srt, expected(&posted.file, 4));
-    assert_ne!(srt, expected(&posted.file, 3));
+    assert_eq!(srt, posted.file.srt(4));
+    assert_ne!(srt, posted.file.srt(3));
 }

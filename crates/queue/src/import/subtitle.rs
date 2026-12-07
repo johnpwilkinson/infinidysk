@@ -12,19 +12,27 @@ use infinidysk_core::subtitle::{Reader, Srt, Step, srt_name};
 
 use super::articles::join_all;
 use super::{Job, Output, Volume};
+use crate::service::elapsed_ms;
 
 /// Each output's SRT, by output index: `None` for files that get none.
 pub(super) async fn make(job: &Arc<Job>, outputs: &[Output]) -> Vec<Option<Vec<u8>>> {
-    let names = names(outputs);
+    let wanted = names(outputs);
+    if !wanted.contains(&true) {
+        return vec![None; outputs.len()];
+    }
     // Bodies the job held before this step stay; those it fetches go once read.
     let held: Arc<HashSet<String>> = Arc::new(job.bodies().entries.keys().cloned().collect());
-    join_all(outputs.iter().zip(names).map(|(output, srt)| {
+    join_all(outputs.iter().zip(wanted).map(|(output, wanted)| {
         let job = Arc::clone(job);
         let held = Arc::clone(&held);
-        let file = output.path.join("/");
-        let volume = Arc::new(Volume::of(file.clone(), &output.meta));
+        // Futures here own what they read, so the volume is made before, for wanted files only.
+        let file = wanted.then(|| {
+            let file = output.path.join("/");
+            let volume = Arc::new(Volume::of(file.clone(), &output.meta));
+            (file, volume)
+        });
         async move {
-            srt?;
+            let (file, volume) = file?;
             let started = Instant::now();
             match read(&job, &volume, &held).await {
                 Ok((srt, read_bytes)) => {
@@ -35,8 +43,7 @@ pub(super) async fn make(job: &Arc<Job>, outputs: &[Output]) -> Vec<Option<Vec<u
                         entries = srt.entries,
                         bytes = srt.text.len(),
                         read_bytes,
-                        elapsed_ms = u64::try_from(started.elapsed().as_millis())
-                            .unwrap_or(u64::MAX),
+                        elapsed_ms = elapsed_ms(started),
                         "made the file's English SRT from its subtitle blocks"
                     );
                     Some(srt.text.into_bytes())
@@ -56,18 +63,22 @@ pub(super) async fn make(job: &Arc<Job>, outputs: &[Output]) -> Vec<Option<Vec<u
     .await
 }
 
-/// The SRT name of each output, by index: `None` for files that are not MKV, and for one
-/// whose SRT name another output in its folder has (compared folded), or another MKV's
-/// SRT took first.
-fn names(outputs: &[Output]) -> Vec<Option<String>> {
+/// Whether each output, by index, gets an SRT: not for files that are not MKV, nor for
+/// one whose SRT name another output in its folder has (compared folded), or another
+/// MKV's SRT took first.
+fn names(outputs: &[Output]) -> Vec<bool> {
     let mut taken: HashSet<String> = outputs.iter().map(|o| fold(&o.path.join("/"))).collect();
     outputs
         .iter()
         .map(|output| {
-            let (name, parents) = output.path.split_last()?;
-            let srt = srt_name(name)?;
+            let Some((name, parents)) = output.path.split_last() else {
+                return false;
+            };
+            let Some(srt) = srt_name(name) else {
+                return false;
+            };
             let mut path = parents.to_vec();
-            path.push(srt.clone());
+            path.push(srt);
             if !taken.insert(fold(&path.join("/"))) {
                 tracing::debug!(
                     target: "infinidysk_queue::import",
@@ -75,9 +86,9 @@ fn names(outputs: &[Output]) -> Vec<Option<String>> {
                     reason = "another file in its folder has the SRT's name",
                     "no English SRT for the file"
                 );
-                return None;
+                return false;
             }
-            Some(srt)
+            true
         })
         .collect()
 }
@@ -118,7 +129,8 @@ async fn fetch(
 ) -> Result<Vec<(u64, Vec<u8>)>, String> {
     ranges.sort_by_key(|r| r.start);
     let article = volume.article_size().max(1);
-    let mut groups: Vec<Vec<ByteRange>> = Vec::new();
+    // Each range with the article ids it covers.
+    let mut groups: Vec<Vec<(ByteRange, Vec<String>)>> = Vec::new();
     // The article ids the last group's ranges cover.
     let mut covered: HashSet<String> = HashSet::new();
     for range in ranges {
@@ -126,15 +138,16 @@ async fn fetch(
         let joins = match (groups.last(), first.first()) {
             (None, _) => false,
             (Some(_), Some(id)) => covered.contains(id),
-            (Some(group), None) => group[0].start / article == range.start / article,
+            (Some(group), None) => group[0].0.start / article == range.start / article,
         };
         if !joins {
             covered.clear();
             groups.push(Vec::new());
         }
-        covered.extend(volume.segment_ids(range.start..range.end));
+        let ids = volume.segment_ids(range.start..range.end);
+        covered.extend(ids.iter().cloned());
         if let Some(group) = groups.last_mut() {
-            group.push(range);
+            group.push((range, ids));
         }
     }
     let groups = join_all(groups.into_iter().map(|group| {
@@ -142,7 +155,7 @@ async fn fetch(
         async move {
             let mut out = Vec::with_capacity(group.len());
             let mut failed = None;
-            for range in &group {
+            for (range, _) in &group {
                 match volume.read(&job, range.start, range.len()).await {
                     Ok(bytes) if bytes.len() as u64 == range.len() => {
                         out.push((range.start, bytes));
@@ -162,7 +175,7 @@ async fn fetch(
                     }
                 }
             }
-            forget(&job, &volume, &group, &held);
+            forget(&job, &group, &held);
             failed.map_or(Ok(out), Err)
         }
     }))
@@ -178,17 +191,17 @@ async fn fetch(
 /// nothing reads them again, and a long track touches thousands.
 // ponytail: an encrypted volume names no segments here, so its articles stay held until
 // the import ends. Upgrade path: map plaintext ranges to posted ones as `read_chain` does.
-fn forget(job: &Job, volume: &Volume, group: &[ByteRange], held: &HashSet<String>) {
-    let ids: Vec<String> = group
+fn forget(job: &Job, group: &[(ByteRange, Vec<String>)], held: &HashSet<String>) {
+    let ids: Vec<&String> = group
         .iter()
-        .flat_map(|r| volume.segment_ids(r.start..r.end))
-        .filter(|id| !held.contains(id))
+        .flat_map(|(_, ids)| ids)
+        .filter(|id| !held.contains(*id))
         .collect();
     if ids.is_empty() {
         return;
     }
     let mut bodies = job.bodies();
     for id in ids {
-        bodies.entries.remove(&id);
+        bodies.entries.remove(id);
     }
 }

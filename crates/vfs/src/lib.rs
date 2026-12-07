@@ -558,8 +558,8 @@ impl Vfs {
         Node::Link { item: srt, target }
     }
 
-    /// The SRT at `/content/<rest…>`, as its renamed video item and blob, when no real
-    /// item there or a sibling's folded name takes the path.
+    /// The SRT at `/content/<rest…>`, as its renamed video item and blob, when the folder
+    /// lists it.
     async fn srt_at(&self, rest: &[&str]) -> Result<Option<(Item, BlobId)>, Error> {
         let Some((name, dir)) = rest.split_last() else {
             return Ok(None);
@@ -575,20 +575,13 @@ impl Vfs {
         else {
             return Ok(None);
         };
-        if self.db.has_child_named(parent.id, name).await? {
-            return Ok(None);
-        }
-        for (id, subtitle) in self.db.subtitles(parent.id).await? {
-            let Some(video) = self.db.item(id).await?.filter(visible) else {
-                continue;
-            };
-            if srt_name(&video.name).as_deref() == Some(*name) {
-                return Ok(
-                    srt_item(&video, subtitle, (*name).to_owned()).map(|i| (i, subtitle.blob))
-                );
-            }
-        }
-        Ok(None)
+        // The listing's own rule, so a lookup finds exactly what the folder lists.
+        let (children, srts) =
+            tokio::try_join!(self.db.children(parent.id), self.db.subtitles(parent.id))?;
+        Ok(with_srts(children, &srts)
+            .into_iter()
+            .filter_map(|(_, srt)| srt)
+            .find(|(srt, _)| srt.name == *name))
     }
 
     /// `/completed-symlinks/<rest…>` as the link to an SRT, while its download is completed.
@@ -1010,6 +1003,13 @@ fn with_srts(
     children: Vec<Item>,
     srts: &[(ItemId, Subtitle)],
 ) -> Vec<(Item, Option<(Item, BlobId)>)> {
+    if srts.is_empty() {
+        return children
+            .into_iter()
+            .filter(visible)
+            .map(|child| (child, None))
+            .collect();
+    }
     let mut taken: std::collections::HashSet<String> =
         children.iter().map(|c| fold(&c.name)).collect();
     let srts: HashMap<ItemId, Subtitle> = srts.iter().copied().collect();

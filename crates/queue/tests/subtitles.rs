@@ -256,7 +256,7 @@ async fn the_english_track_is_stored_listed_and_read_from_its_own_blocks() {
     // import reads anyway.
     let mut allowed: BTreeSet<String> = baseline.served.iter().cloned().collect();
     let mut ranges = posted.file.index_reads();
-    ranges.extend(posted.file.block_windows(4));
+    ranges.extend(block_ranges(&posted.file, 4));
     allowed.extend(articles_over(&posted, &ranges));
     for id in &on.served {
         assert!(
@@ -599,4 +599,58 @@ async fn of_two_english_tracks_the_unforced_one_is_stored() {
     let srt = String::from_utf8(stored(&on.db, subtitle).await).unwrap();
     assert_eq!(srt, posted.file.srt(4));
     assert_ne!(srt, posted.file.srt(3));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_article_past_a_blocks_end_is_fetched() {
+    let article = 256;
+    let posted = posted(
+        &MkvSpec::text_subtitles(vec![SubtitleSpec::new(Some("eng"), Some("en"), false)]),
+        article,
+    );
+    let file = &posted.file;
+    let mut allowed = file.index_reads();
+    allowed.extend(block_ranges(file, 3));
+    let wanted = articles_over(&posted, &allowed);
+    // A short English block ends near an article's end, and the next article holds other
+    // data only: no English block, nor the head, Tags or Cues.
+    let edge = file
+        .blocks
+        .iter()
+        .filter(|b| b.track == 3)
+        .map(|b| b.at + b.len)
+        .find(|&end| {
+            let next = end.div_ceil(article as u64);
+            article as u64 - end % article as u64 <= 64
+                && !wanted.contains(&format!("{PREFIX}-{next}@loopback"))
+        });
+    assert!(
+        edge.is_some(),
+        "the file has a block ending before an article of other data"
+    );
+
+    let baseline = import(&posted, false).await;
+    let on = import(&posted, true).await;
+    let mut expected: BTreeSet<String> = baseline.served.iter().cloned().collect();
+    expected.extend(wanted);
+    for id in &on.served {
+        assert!(
+            expected.contains(id),
+            "{id} holds no English block, head, Tags or Cues"
+        );
+    }
+    let subtitle = on.db.subtitle(on.video.id).await.unwrap().unwrap();
+    let srt = String::from_utf8(stored(&on.db, subtitle).await).unwrap();
+    assert_eq!(srt, file.srt(3));
+}
+
+/// What reading the blocks of `track` may touch: each block from the earliest place its
+/// cue allows (behind the shortest Cluster header, a 4-byte ID and a 1-byte size) to the
+/// block's true end, and nothing past it.
+fn block_ranges(file: &GeneratedMkv, track: u64) -> Vec<Range<u64>> {
+    file.blocks
+        .iter()
+        .filter(|b| b.track == track)
+        .map(|b| b.cluster_at + 5 + b.relative..b.at + b.len)
+        .collect()
 }

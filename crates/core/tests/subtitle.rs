@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use infinidysk_core::ByteRange;
 use infinidysk_core::subtitle::{NoSrt, Reader, Srt, Step};
-use infinidysk_testkit::{MkvSpec, SubtitleSpec};
+use infinidysk_testkit::{GeneratedMkv, MkvSpec, SubtitleSpec};
 
 /// Serves each range the reader asks for from `data`, and logs it.
 fn read(data: &[u8]) -> (Result<Srt, NoSrt>, Vec<ByteRange>) {
@@ -59,7 +59,7 @@ fn chooses(spec: &MkvSpec, track: u64) -> Srt {
     assert_eq!(srt.entries, blocks);
     assert_eq!(srt.text, file.srt(track));
     let mut allowed = file.index_reads();
-    allowed.extend(file.block_windows(track));
+    allowed.extend(block_ranges(&file, track));
     assert_within(&log, &allowed);
     srt
 }
@@ -315,4 +315,48 @@ fn blocks_are_found_behind_cluster_sizes_of_mixed_widths() {
         },
         4,
     );
+}
+
+#[test]
+fn block_reads_end_at_the_blocks_end() {
+    let spec = MkvSpec::text_subtitles(vec![SubtitleSpec::new(Some("eng"), Some("en"), false)]);
+    let file = spec.generate();
+    // Every English block is short, and another track's block follows it in its Cluster.
+    let english: Vec<_> = file.blocks.iter().filter(|b| b.track == 3).collect();
+    assert!(english.len() > 6);
+    for block in &english {
+        assert!(block.len < 100, "{block:?}");
+        assert!(
+            file.blocks.iter().any(|b| b.track != 3
+                && b.cluster_at == block.cluster_at
+                && b.at == block.at + block.len),
+            "{block:?} is followed by another track's block"
+        );
+    }
+    let (srt, log) = read(&file.data);
+    assert_eq!(srt.unwrap().entries, english.len());
+    let index = file.index_reads();
+    let blocks = block_ranges(&file, 3);
+    for range in log
+        .iter()
+        .filter(|r| !index.iter().any(|a| a.start <= r.start && r.end <= a.end))
+    {
+        assert!(
+            blocks
+                .iter()
+                .any(|a| a.start <= range.start && range.end <= a.end),
+            "{range:?} reads past the end of every English block"
+        );
+    }
+}
+
+/// What reading the blocks of `track` may touch: each block from the earliest place its
+/// cue allows (behind the shortest Cluster header, a 4-byte ID and a 1-byte size) to the
+/// block's true end, and nothing past it.
+fn block_ranges(file: &GeneratedMkv, track: u64) -> Vec<Range<u64>> {
+    file.blocks
+        .iter()
+        .filter(|b| b.track == track)
+        .map(|b| b.cluster_at + 5 + b.relative..b.at + b.len)
+        .collect()
 }

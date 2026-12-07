@@ -217,9 +217,9 @@ impl MkvSpec {
         let tracks_at = info_at + info.len() as u64;
         let clusters_at = tracks_at + tracks_element.len() as u64;
         let segment_data = (ebml.len() + 12) as u64;
-        // The Tracks header is its 4-byte ID and the size of its body; entries follow.
-        let body_len = entries.iter().map(Vec::len).sum::<usize>() as u64;
-        let mut entry_at = segment_data + tracks_at + 4 + vint(body_len).len() as u64;
+        // The entries end where Tracks ends, right after its header.
+        let header_len = tracks_element.len() - entries.iter().map(Vec::len).sum::<usize>();
+        let mut entry_at = segment_data + tracks_at + header_len as u64;
         for (track, entry) in tracks.iter_mut().zip(&entries) {
             track.entry = entry_at..entry_at + entry.len() as u64;
             entry_at = track.entry.end;

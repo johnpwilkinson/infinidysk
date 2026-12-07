@@ -332,10 +332,9 @@ fn two_entries_with_one_track_number_are_refused() {
     );
     assert_eq!(file.data[number.2..number.3], [6]);
     file.data[number.2] = 5;
-    let result = patch(&file.data);
-    assert!(
-        matches!(result, Err(NoPatch::Unreadable(Error::Corrupt { .. }))),
-        "{result:?}"
+    assert_eq!(
+        patch(&file.data),
+        Err(NoPatch::DuplicateTrackNumber { track: 5 })
     );
 }
 
@@ -514,9 +513,10 @@ fn byte_flips_never_panic() {
     }
     // `apply` parses Cluster headers and blocks from the file it is given.
     let patch = patch(&file.data).unwrap();
+    let mut data = file.data.clone();
     for at in range(&file.clusters) {
         for flip in [0xFF, 0x01, 0x80] {
-            let mut data = file.data.clone();
+            data.copy_from_slice(&file.data);
             data[at] ^= flip;
             patch.apply(&mut data);
         }

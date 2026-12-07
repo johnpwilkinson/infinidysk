@@ -38,14 +38,14 @@ const TAG_TRACK_UID: u32 = 0x63C5;
 const SIMPLE_TAG: u32 = 0x67C8;
 const TAG_NAME: u32 = 0x45A3;
 const TAG_STRING: u32 = 0x4487;
-const CUES: u32 = 0x1C53_BB6B;
+pub(crate) const CUES: u32 = 0x1C53_BB6B;
 const CUE_POINT: u32 = 0xBB;
 const CUE_TIME: u32 = 0xB3;
 const CUE_TRACK_POSITIONS: u32 = 0xB7;
 const CUE_TRACK: u32 = 0xF7;
 const CUE_CLUSTER_POSITION: u32 = 0xF1;
 const CUE_RELATIVE_POSITION: u32 = 0xF0;
-const CLUSTER: u32 = 0x1F43_B675;
+pub(crate) const CLUSTER: u32 = 0x1F43_B675;
 
 const EBML_ID: [u8; 4] = EBML.to_be_bytes();
 /// Room for any element ID and the first byte of its size, which give the header's length.
@@ -219,7 +219,7 @@ struct Header {
 }
 
 /// Why an element header could not be decoded.
-enum Bad {
+pub(crate) enum Bad {
     /// The bytes ran out.
     Short,
     Invalid(&'static str),
@@ -536,7 +536,7 @@ fn header_len(b: &[u8]) -> Option<u64> {
 }
 
 /// Element ID, header length and size (`None`: unknown) at the start of `b`.
-fn element_header(b: &[u8]) -> Result<(u32, usize, Option<u64>), Bad> {
+pub(crate) fn element_header(b: &[u8]) -> Result<(u32, usize, Option<u64>), Bad> {
     let first = *b.first().ok_or(Bad::Short)?;
     let id_len = first.leading_zeros() as usize + 1;
     if id_len > 4 {
@@ -548,20 +548,27 @@ fn element_header(b: &[u8]) -> Result<(u32, usize, Option<u64>), Bad> {
         .iter()
         .fold(0u32, |v, &x| (v << 8) | u32::from(x));
 
-    let rest = b.get(id_len..).unwrap_or_default();
-    let first = *rest.first().ok_or(Bad::Short)?;
+    let (size, size_len) = vint(b.get(id_len..).unwrap_or_default())?;
+    let unknown = size == (1u64 << (7 * size_len)) - 1;
+    Ok((id, id_len + size_len, (!unknown).then_some(size)))
+}
+
+/// The EBML variable-length integer at the start of `b`: its value with the marker bit
+/// removed, and its length.
+pub(crate) fn vint(b: &[u8]) -> Result<(u64, usize), Bad> {
+    let first = *b.first().ok_or(Bad::Short)?;
     if first == 0 {
         return Err(Bad::Invalid("bad element size"));
     }
-    let size_len = first.leading_zeros() as usize + 1;
-    let tail = rest.get(1..size_len).ok_or(Bad::Short)?;
-    let size = tail
+    let len = first.leading_zeros() as usize + 1;
+    let value = b
+        .get(1..len)
+        .ok_or(Bad::Short)?
         .iter()
-        .fold(u64::from(first) & (0xFF >> size_len), |v, &x| {
+        .fold(u64::from(first) & (0xFF >> len), |v, &x| {
             (v << 8) | u64::from(x)
         });
-    let unknown = size == (1u64 << (7 * size_len)) - 1;
-    Ok((id, id_len + size_len, (!unknown).then_some(size)))
+    Ok((value, len))
 }
 
 /// One child element inside a body that was read.

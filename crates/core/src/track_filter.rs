@@ -13,7 +13,7 @@
 use std::collections::BTreeSet;
 
 use crate::ByteRange;
-use crate::mkv::{self, Cues, Mkv, Track, TrackKind};
+use crate::mkv::{self, CLUSTER, CUES, Cues, Mkv, Track, TrackKind, element_header, vint};
 
 /// Files with at most this many subtitle tracks are left alone.
 pub const SUBTITLE_THRESHOLD: usize = 8;
@@ -23,8 +23,6 @@ pub const BLOCK_PROBE: usize = 64;
 /// at most 8 bytes.
 pub const CLUSTER_PROBE: usize = 12;
 
-const CUES_ID: [u8; 4] = [0x1C, 0x53, 0xBB, 0x6B];
-const CLUSTER: u32 = 0x1F43_B675;
 const SIMPLE_BLOCK: u32 = 0xA3;
 const BLOCK_GROUP: u32 = 0xA0;
 const BLOCK: u32 = 0xA1;
@@ -83,6 +81,8 @@ pub enum NoPatch {
     FewSubtitles { subtitles: usize },
     #[error("every subtitle track is kept")]
     NothingHidden,
+    #[error("two TrackEntries share track number {track}, so its blocks cannot be told apart")]
+    DuplicateTrackNumber { track: u64 },
     #[error("the file has no Cues, so the blocks of hidden tracks cannot be found")]
     NoCues,
     #[error("track {track} has no NUMBER_OF_FRAMES tag, so its blocks cannot be counted")]
@@ -137,21 +137,20 @@ pub fn work_out(read: Result<Mkv, mkv::Error>) -> Result<Patch, NoPatch> {
     let mut numbers = BTreeSet::new();
     for track in &mkv.tracks {
         if !numbers.insert(track.number) {
-            return Err(corrupt(
-                track.entry.start,
-                "two TrackEntries share a TrackNumber",
-            ));
+            return Err(NoPatch::DuplicateTrackNumber {
+                track: track.number,
+            });
         }
     }
 
+    // Distinct already: each track's positions are distinct and track numbers are unique.
     let mut blocks = Vec::new();
     for track in &hidden {
         blocks.extend(located_blocks(&mkv, cues, track)?);
     }
     blocks.sort_by_key(|b| (b.cluster_at, b.relative, b.track));
-    blocks.dedup();
 
-    let hidden_numbers: BTreeSet<u64> = hidden.iter().map(|t| t.number).collect();
+    let hidden_numbers: Vec<u64> = hidden.iter().map(|t| t.number).collect();
     let mut edits = Vec::new();
     for track in &hidden {
         let bytes = void(track.entry.len())
@@ -173,7 +172,7 @@ pub fn work_out(read: Result<Mkv, mkv::Error>) -> Result<Patch, NoPatch> {
         }
     }
     Ok(Patch {
-        hidden: hidden.iter().map(|t| t.number).collect(),
+        hidden: hidden_numbers,
         edits,
         blocks,
     })
@@ -181,7 +180,11 @@ pub fn work_out(read: Result<Mkv, mkv::Error>) -> Result<Patch, NoPatch> {
 
 /// The subtitle tracks to hide, in track order.
 fn hidden_tracks<'a>(subtitles: &[&'a Track]) -> Vec<&'a Track> {
-    let english = |t: &Track| t.language.to_ascii_lowercase().starts_with("en");
+    let english = |t: &Track| {
+        t.language
+            .get(..2)
+            .is_some_and(|l| l.eq_ignore_ascii_case("en"))
+    };
     let keep = subtitles.iter().position(|t| english(t) && !t.forced);
     subtitles
         .iter()
@@ -236,7 +239,7 @@ fn located_blocks(mkv: &Mkv, cues: &Cues, track: &Track) -> Result<Vec<HiddenBlo
 // the reader's `Cues.body` and this edit's rewritten Cues. Upgrade path: the reader keeps
 // only the kept points' ranges and the edit is described as those ranges plus a Void
 // header, both read from the file when the patch is applied.
-fn rewrite_cues(cues: &Cues, hidden: &BTreeSet<u64>) -> Result<Option<Edit>, NoPatch> {
+fn rewrite_cues(cues: &Cues, hidden: &[u64]) -> Result<Option<Edit>, NoPatch> {
     let element = cues.element;
     let bad = |reason| corrupt(element.start, reason);
     let body_at = element
@@ -245,12 +248,11 @@ fn rewrite_cues(cues: &Cues, hidden: &BTreeSet<u64>) -> Result<Option<Edit>, NoP
         .ok_or_else(|| bad("Cues body longer than the element"))?;
     let size_len = body_at
         .checked_sub(element.start)
-        .and_then(|header| header.checked_sub(CUES_ID.len() as u64))
+        .and_then(|header| header.checked_sub(CUES.to_be_bytes().len() as u64))
         .and_then(|len| usize::try_from(len).ok())
-        .filter(|len| (1..=8).contains(len))
         .ok_or_else(|| bad("Cues header of an impossible length"))?;
 
-    let mut body = Vec::new();
+    let mut kept = Vec::new();
     for point in &cues.points {
         if point.positions.iter().any(|p| hidden.contains(&p.track)) {
             continue;
@@ -266,12 +268,13 @@ fn rewrite_cues(cues: &Cues, hidden: &BTreeSet<u64>) -> Result<Option<Edit>, NoP
                 cues.body.get(start..end)
             })
             .ok_or_else(|| bad("CuePoint outside the Cues body"))?;
-        body.extend_from_slice(bytes);
+        kept.push(bytes);
     }
+    let kept_len: usize = kept.iter().map(|bytes| bytes.len()).sum();
     let gap = cues
         .body
         .len()
-        .checked_sub(body.len())
+        .checked_sub(kept_len)
         .ok_or_else(|| bad("CuePoints overlap"))?;
     match gap {
         0 => return Ok(None),
@@ -280,22 +283,15 @@ fn rewrite_cues(cues: &Cues, hidden: &BTreeSet<u64>) -> Result<Option<Edit>, NoP
     }
 
     // Shorter than the old body, so it fits the old size field when that body did.
-    let marker = 1u64 << (7 * size_len);
-    if cues.body.len() as u64 > marker - 2 {
-        return Err(bad("Cues body too long for its size field"));
-    }
-    let size = (body.len() as u64 | marker).to_be_bytes();
-    let size = size
-        .get(8 - size_len..)
+    let size = size_field(kept_len as u64, size_len)
         .ok_or_else(|| bad("Cues header of an impossible length"))?;
-    let mut bytes = Vec::with_capacity(cues.body.len().saturating_add(4 + size_len));
-    bytes.extend_from_slice(&CUES_ID);
-    bytes.extend_from_slice(size);
-    bytes.extend_from_slice(&body);
-    bytes.extend(void(gap as u64).ok_or(NoPatch::CuesGap)?);
-    if bytes.len() as u64 != element.len() {
-        return Err(bad("Cues rewrite changed its length"));
+    let mut bytes = Vec::with_capacity(usize::try_from(element.len()).unwrap_or_default());
+    bytes.extend_from_slice(&CUES.to_be_bytes());
+    bytes.extend_from_slice(&size);
+    for point in kept {
+        bytes.extend_from_slice(point);
     }
+    bytes.extend(void(gap as u64).ok_or(NoPatch::CuesGap)?);
     Ok(Some(Edit {
         at: element.start,
         bytes,
@@ -305,23 +301,27 @@ fn rewrite_cues(cues: &Cues, hidden: &BTreeSet<u64>) -> Result<Option<Edit>, NoP
 /// A Void element exactly `total` bytes long: the smallest size field that fits, then
 /// zeros. `None` below 2 bytes or past the largest 8-byte size.
 fn void(total: u64) -> Option<Vec<u8>> {
-    for size_len in 1..=8u32 {
-        let Some(payload) = total.checked_sub(1 + u64::from(size_len)) else {
-            continue;
-        };
-        let marker = 1u64 << (7 * size_len);
-        // All ones is "unknown size", so the largest payload is two below the marker.
-        if payload > marker - 2 {
-            continue;
-        }
+    (1..=8).find_map(|size_len| {
+        let size = size_field(total.checked_sub(1 + size_len as u64)?, size_len)?;
         let mut out = Vec::with_capacity(usize::try_from(total).ok()?);
         out.push(VOID);
-        let size = (payload | marker).to_be_bytes();
-        out.extend_from_slice(size.get(8 - size_len as usize..)?);
+        out.extend_from_slice(&size);
         out.resize(usize::try_from(total).ok()?, 0);
-        return Some(out);
+        Some(out)
+    })
+}
+
+/// `value` as an EBML size field of exactly `len` bytes (1 to 8). `None` when it does not
+/// fit: all ones is "unknown size", so the largest value is two below the marker bit.
+fn size_field(value: u64, len: usize) -> Option<Vec<u8>> {
+    if !(1..=8).contains(&len) {
+        return None;
     }
-    None
+    let marker = 1u64 << (7 * len);
+    if value > marker - 2 {
+        return None;
+    }
+    Some((value | marker).to_be_bytes().get(8 - len..)?.to_vec())
 }
 
 impl Patch {
@@ -353,12 +353,11 @@ impl Patch {
     pub fn apply(&self, file: &mut [u8]) {
         self.apply_edits(0, file);
         for block in &self.blocks {
-            let Some(at) = probe(file, block.cluster_at, CLUSTER_PROBE)
-                .and_then(|header| block.block_at(header))
+            let Some(at) = rest(file, block.cluster_at).and_then(|header| block.block_at(header))
             else {
                 continue;
             };
-            if !probe(file, at, BLOCK_PROBE).is_some_and(|bytes| block.is_block(bytes)) {
+            if !rest(file, at).is_some_and(|bytes| block.is_block(bytes)) {
                 continue;
             }
             if let Some(id) = usize::try_from(at).ok().and_then(|at| file.get_mut(at)) {
@@ -368,10 +367,9 @@ impl Patch {
     }
 }
 
-/// Up to `len` bytes of `file` from `at`.
-fn probe(file: &[u8], at: u64, len: usize) -> Option<&[u8]> {
-    let rest = file.get(usize::try_from(at).ok()?..)?;
-    Some(rest.get(..len).unwrap_or(rest))
+/// The bytes of `file` from `at` to its end.
+fn rest(file: &[u8], at: u64) -> Option<&[u8]> {
+    file.get(usize::try_from(at).ok()?..)
 }
 
 impl HiddenBlock {
@@ -379,12 +377,11 @@ impl HiddenBlock {
     /// [`CLUSTER_PROBE`]). `None` unless they start a Cluster header.
     #[must_use]
     pub fn block_at(&self, cluster_header: &[u8]) -> Option<u64> {
-        let (id, id_len) = element_id(cluster_header)?;
+        let (id, header, _) = element_header(cluster_header).ok()?;
         if id != CLUSTER {
             return None;
         }
-        let (_, size_len) = vint(cluster_header.get(id_len..)?)?;
-        let header = u64::try_from(id_len.checked_add(size_len)?).ok()?;
+        let header = u64::try_from(header).ok()?;
         self.cluster_at
             .checked_add(header)?
             .checked_add(self.relative)
@@ -401,62 +398,30 @@ impl HiddenBlock {
 
 /// The track number of the `SimpleBlock` or `BlockGroup` that starts `bytes`.
 fn block_track(bytes: &[u8]) -> Option<u64> {
-    let (id, id_len) = element_id(bytes)?;
-    let (size, size_len) = vint(bytes.get(id_len..)?)?;
-    let body = id_len.checked_add(size_len)?;
+    let track = |body: &[u8]| vint(body).ok().map(|(track, _)| track);
+    let (id, body, size) = element_header(bytes).ok()?;
     match id {
-        SIMPLE_BLOCK => vint(bytes.get(body..)?).map(|(track, _)| track),
+        SIMPLE_BLOCK => track(bytes.get(body..)?),
         BLOCK_GROUP => {
-            let end = usize::try_from(size)
-                .ok()
+            let end = size
+                .and_then(|size| usize::try_from(size).ok())
                 .and_then(|size| body.checked_add(size))
                 .map_or(bytes.len(), |end| end.min(bytes.len()));
             let mut pos = body;
             while pos < end {
                 let child = bytes.get(pos..)?;
-                let (id, id_len) = element_id(child)?;
-                let (size, size_len) = vint(child.get(id_len..)?)?;
-                let child_body = id_len.checked_add(size_len)?;
+                let (id, child_body, size) = element_header(child).ok()?;
                 if id == BLOCK {
-                    return vint(child.get(child_body..)?).map(|(track, _)| track);
+                    return track(child.get(child_body..)?);
                 }
                 pos = pos
                     .checked_add(child_body)?
-                    .checked_add(usize::try_from(size).ok()?)?;
+                    .checked_add(usize::try_from(size?).ok()?)?;
             }
             None
         }
         _ => None,
     }
-}
-
-/// An element ID and its length.
-fn element_id(b: &[u8]) -> Option<(u32, usize)> {
-    let len = b.first()?.leading_zeros() as usize + 1;
-    if len > 4 {
-        return None;
-    }
-    let id = b
-        .get(..len)?
-        .iter()
-        .fold(0u32, |v, &x| (v << 8) | u32::from(x));
-    Some((id, len))
-}
-
-/// An EBML variable-length integer with its marker bit removed, and its length.
-fn vint(b: &[u8]) -> Option<(u64, usize)> {
-    let first = *b.first()?;
-    if first == 0 {
-        return None;
-    }
-    let len = first.leading_zeros() as usize + 1;
-    let value = b
-        .get(1..len)?
-        .iter()
-        .fold(u64::from(first) & (0xFF >> len), |v, &x| {
-            (v << 8) | u64::from(x)
-        });
-    Some((value, len))
 }
 
 #[cfg(test)]
@@ -519,22 +484,17 @@ mod tests {
 
     #[test]
     fn a_one_byte_gap_is_refused() {
-        assert_eq!(
-            rewrite_cues(&cues(&[1, 3], 1), &[4].into()),
-            Err(NoPatch::CuesGap)
-        );
+        assert_eq!(rewrite_cues(&cues(&[1, 3], 1), &[4]), Err(NoPatch::CuesGap));
     }
 
     #[test]
     fn nothing_dropped_is_no_edit() {
-        assert_eq!(rewrite_cues(&cues(&[1, 3], 0), &[4].into()), Ok(None));
+        assert_eq!(rewrite_cues(&cues(&[1, 3], 0), &[4]), Ok(None));
     }
 
     #[test]
     fn dropped_points_become_one_void() {
-        let edit = rewrite_cues(&cues(&[1, 3, 1], 0), &[3].into())
-            .unwrap()
-            .unwrap();
+        let edit = rewrite_cues(&cues(&[1, 3, 1], 0), &[3]).unwrap().unwrap();
         assert_eq!(edit.at, 100);
         let mut expected = vec![0x1C, 0x53, 0xBB, 0x6B, 0x94];
         expected.extend(point_bytes(1));
@@ -545,9 +505,7 @@ mod tests {
 
     #[test]
     fn every_point_dropped_leaves_an_empty_body_and_a_void() {
-        let edit = rewrite_cues(&cues(&[3, 4], 0), &[3, 4].into())
-            .unwrap()
-            .unwrap();
+        let edit = rewrite_cues(&cues(&[3, 4], 0), &[3, 4]).unwrap().unwrap();
         let mut expected = vec![0x1C, 0x53, 0xBB, 0x6B, 0x80, VOID, 0x92];
         expected.resize(5 + 20, 0);
         assert_eq!(edit.bytes, expected);
@@ -590,7 +548,7 @@ mod tests {
                 },
             ],
         };
-        let edit = rewrite_cues(&cues, &[3].into()).unwrap().unwrap();
+        let edit = rewrite_cues(&cues, &[3]).unwrap().unwrap();
         let mut expected = vec![0x1C, 0x53, 0xBB, 0x6B, 0x8A];
         expected.extend(kept);
         expected.extend([VOID, 0x8D]);

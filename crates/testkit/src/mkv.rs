@@ -588,10 +588,6 @@ pub struct GeneratedMkv {
     pub timestamp_scale: u64,
 }
 
-/// Bytes an SRT reader reads past the last place a block can start (behind a 12-byte
-/// Cluster header): `BLOCK_PROBE` of `infinidysk_core::subtitle`.
-const SRT_BLOCK_PROBE: u64 = 512;
-
 impl GeneratedMkv {
     /// What the head, Tags and Cues reads may touch: up to the end of the first Cluster's
     /// header (the Matroska reader stops there), the Tags and the Cues.
@@ -600,22 +596,6 @@ impl GeneratedMkv {
         let mut ranges = vec![0..self.clusters.start + CLUSTER_HEADER, self.cues.clone()];
         ranges.extend(self.tags.clone());
         ranges
-    }
-
-    /// Each block of `track` from 7 bytes before it to its end, or to
-    /// [`SRT_BLOCK_PROBE`] bytes past the last place it could start (behind a 12-byte
-    /// Cluster header) when that is further.
-    #[must_use]
-    pub fn block_windows(&self, track: u64) -> Vec<Range<u64>> {
-        self.blocks
-            .iter()
-            .filter(|b| b.track == track)
-            .map(|b| {
-                b.at - 7
-                    ..(b.at + b.len)
-                        .max(b.cluster_at + CLUSTER_HEADER + b.relative + SRT_BLOCK_PROBE)
-            })
-            .collect()
     }
 
     /// The SRT the record gives for `track`: its blocks in time order, each from its time

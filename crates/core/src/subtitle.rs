@@ -6,18 +6,22 @@
 //! [`Step::Need`], and the caller passes their bytes back to [`Reader::next`].
 //!
 //! Besides the reads of [`mkv::Reader`], it asks for the candidate tracks' `TrackEntry`
-//! elements and the `Info` body, both inside the head (usually read already), and for
-//! each block one window from at most 7 bytes before the block to past its start, then
-//! the rest of the block when the window ends inside it. A Cluster header is never read:
-//! `CueRelativePosition` counts from the end of a header 5 to 12 bytes long, so each block
-//! has 8 candidate starts. The header length is the one valid for every block of its
-//! Cluster, or when several are, the one all decided Clusters share.
+//! elements and the `Info` body, both inside the head (usually read already), and for the
+//! bytes of each block, from at most 7 bytes before it to its end and never past it. A
+//! Cluster header is never read: `CueRelativePosition` counts from the end of a header 5
+//! to 12 bytes long, so each block has 8 candidate starts. Each block is read in rounds:
+//! a round asks only up to the nearest byte some still-possible start needs next, which
+//! lies inside the true block whichever start is true, until one start is left as a whole
+//! valid `BlockGroup`. Every block of a Cluster shares its start, so the blocks of one
+//! Cluster rule out each other's false starts. Blocks are read in chunks of whole
+//! Clusters, every round of a chunk before the next, so a caller can keep what a chunk
+//! reads between its rounds.
 //!
 //! The text is the block's frame; it starts at the cue's time and lasts the block's
 //! `BlockDuration`. A file whose Cues do not locate every block of the track gets no SRT.
 
+use std::collections::BTreeMap;
 use std::collections::btree_map;
-use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::ByteRange;
@@ -32,8 +36,8 @@ const TIMESTAMP_SCALE: u32 = 0x2A_D7B1;
 const FLAG_HEARING_IMPAIRED: u32 = 0x55AB;
 const CONTENT_ENCODINGS: u32 = 0x6D80;
 const SIMPLE_BLOCK: u32 = 0xA3;
-const BLOCK_GROUP: u32 = 0xA0;
-const BLOCK: u32 = 0xA1;
+const BLOCK_GROUP: u8 = 0xA0;
+const BLOCK: u8 = 0xA1;
 const BLOCK_DURATION: u32 = 0x9B;
 
 /// Matroska's default: timestamps count milliseconds.
@@ -41,13 +45,13 @@ const DEFAULT_SCALE: u64 = 1_000_000;
 const NS_PER_MS: u64 = 1_000_000;
 /// The shortest Cluster header: a 4-byte ID and a 1-byte size.
 const CLUSTER_HEADER_MIN: u64 = 5;
-/// The longest Cluster header: a 4-byte ID and an 8-byte size.
-const CLUSTER_HEADER_MAX: u64 = 12;
-/// Places a block can start for one cue: one per Cluster header length.
+/// Places a block can start for one cue: one per Cluster header length, 5 to 12 bytes.
 const CANDIDATES: usize = 8;
-/// Bytes read past the last place a block can start: room for its headers and, for
-/// most cues, the whole block, so its article is not fetched again for the rest.
-const BLOCK_PROBE: u64 = 512;
+/// The shortest `BlockGroup` a text block can be: its ID and size, a `Block` ID and size,
+/// a track number, a 2-byte timestamp and flags, and a `BlockDuration` ID and size.
+const MIN_BLOCK: usize = 10;
+/// Blocks located together, rounded up to whole Clusters.
+const CHUNK: usize = 128;
 /// `Info` bodies larger than this are refused; real ones are a few hundred bytes.
 const INFO_MAX: u64 = 1_000_000;
 /// Subtitle blocks longer than this are refused, so a corrupt or false size cannot make
@@ -120,10 +124,6 @@ const fn corrupt(offset: u64, reason: &'static str) -> NoSrt {
     NoSrt::Unreadable(mkv::Error::Corrupt { offset, reason })
 }
 
-const fn truncated(offset: u64, reason: &'static str) -> NoSrt {
-    NoSrt::Unreadable(mkv::Error::Truncated { offset, reason })
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
     /// Call [`Reader::next`] again with the bytes of every one of these ranges, in any
@@ -157,22 +157,40 @@ enum Phase {
     Choose,
     /// Read `TimestampScale` from this `Info` body.
     Info(ByteRange),
-    Locate,
-    Read,
+    /// Locate the chunk of blocks that starts at this index.
+    Locate(usize),
     Finished,
 }
 
 /// One block of the chosen track, where the Cues say it is.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Block {
     cluster_at: u64,
     /// `CueTime`, in timestamp units.
     time: u64,
-    /// From 7 bytes before the latest place the block can start to [`BLOCK_PROBE`] bytes
-    /// past it, cut at the end of the file.
-    window: ByteRange,
-    /// The whole block element once it is found.
-    element: ByteRange,
+    /// The earliest place the block can start: behind the shortest Cluster header. It
+    /// starts `k` bytes later, for `k` in `0..CANDIDATES`.
+    start: u64,
+    /// The bytes read from `start` on.
+    bytes: Vec<u8>,
+    /// Bit `k`: the block may still start at `start + k`.
+    possible: u8,
+    /// Why the last whole candidate was not a usable block, given when none is left.
+    refused: Option<NoSrt>,
+    /// Once found: its offset, duration and text.
+    found: Option<(u64, u64, String)>,
+}
+
+/// What one candidate start of a block is, from the bytes read so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Probe {
+    /// Not a `BlockGroup` of the track.
+    Invalid,
+    /// Its next check needs the bytes up to this length from its start. A valid block at
+    /// this start reaches at least that far.
+    Need(usize),
+    /// Its headers check out and its whole element, this long, is read.
+    Whole(usize),
 }
 
 impl Reader {
@@ -230,11 +248,8 @@ impl Reader {
                 Phase::Head => self.read_head()?,
                 Phase::Choose => self.choose()?,
                 Phase::Info(body) => self.info(body)?,
-                Phase::Locate => self.locate()?,
-                Phase::Read => match self.read_blocks()? {
-                    Ok(srt) => return Ok(Ok(srt)),
-                    Err(need) => Some(need),
-                },
+                Phase::Locate(from) if from >= self.blocks.len() => return self.render().map(Ok),
+                Phase::Locate(from) => self.locate(from)?,
             };
             if let Some(need) = need {
                 return Ok(Err(need));
@@ -337,105 +352,175 @@ impl Reader {
         self.scale = timestamp_scale(bytes, body.start)?;
         // The head is done with; only block bytes come from here on.
         self.have.clear();
-        self.phase = Phase::Locate;
+        self.phase = Phase::Locate(0);
         Ok(None)
     }
 
-    /// Finds each block among its candidate starts.
-    fn locate(&mut self) -> Result<Option<Vec<ByteRange>>, NoSrt> {
-        let missing: Vec<ByteRange> = self
-            .blocks
-            .iter()
-            .map(|b| b.window)
-            .filter(|&w| exact(&self.have, w).is_none())
-            .collect();
-        if !missing.is_empty() {
-            return Ok(Some(missing));
-        }
-        // Each block's valid candidates, as a bit per Cluster header length.
-        let mut found = Vec::with_capacity(self.blocks.len());
-        for block in &self.blocks {
-            let bytes = exact(&self.have, block.window).unwrap_or_default();
-            let mut valid = Candidates::default();
-            for k in 0..CANDIDATES {
-                if let Some(len) = bytes.get(k..).and_then(|b| candidate(b, self.track)) {
-                    valid.mask |= 1 << k;
-                    valid.lens[k] = len;
-                }
+    /// One round of the chunk of blocks from `from`: takes in the bytes asked for last
+    /// round, rules out candidates, and asks for more, or moves to the next chunk.
+    fn locate(&mut self, from: usize) -> Result<Option<Vec<ByteRange>>, NoSrt> {
+        let to = chunk_end(&self.blocks, from);
+        for block in &mut self.blocks[from..to] {
+            let held = block.start + block.bytes.len() as u64;
+            if let Some(bytes) = self.have.get(&held) {
+                block.bytes.extend_from_slice(bytes);
             }
-            if valid.mask == 0 {
-                return Err(NoSrt::BlockNotFound {
-                    cluster: block.cluster_at,
-                });
+        }
+        self.have.clear();
+        let chunk = &mut self.blocks[from..to];
+        for block in chunk.iter_mut().filter(|b| b.found.is_none()) {
+            block.check(self.track, self.file_size);
+        }
+        // Every block of a Cluster starts behind the same header.
+        let mut shared: BTreeMap<u64, u8> = BTreeMap::new();
+        for block in chunk.iter() {
+            *shared.entry(block.cluster_at).or_insert(u8::MAX) &= block.possible;
+        }
+        let mut need = Vec::new();
+        let mut stuck = None;
+        for block in chunk.iter_mut().filter(|b| b.found.is_none()) {
+            block.possible &= shared.get(&block.cluster_at).copied().unwrap_or_default();
+            match block.next(self.track, self.file_size)? {
+                Next::Found => {}
+                Next::Read(range) => need.push(range),
+                Next::Stuck => stuck = stuck.or(Some(block.cluster_at)),
             }
-            found.push(valid);
         }
-        let headers = header_lengths(&self.blocks, &found);
-        for (block, valid) in self.blocks.iter_mut().zip(&found) {
-            let k = headers
-                .get(&block.cluster_at)
-                .copied()
-                .ok_or(NoSrt::BlockNotFound {
-                    cluster: block.cluster_at,
-                })?
-                .ok_or(NoSrt::AmbiguousBlock {
-                    cluster: block.cluster_at,
-                })?;
-            block.element = element(block.window.start + k as u64, valid.lens[k], self.file_size)?;
+        if !need.is_empty() {
+            return Ok(Some(need));
         }
-        self.phase = Phase::Read;
+        if let Some(cluster) = stuck {
+            return Err(NoSrt::AmbiguousBlock { cluster });
+        }
+        self.phase = Phase::Locate(to);
         Ok(None)
     }
 
-    /// Reads each block whole and renders the SRT.
-    fn read_blocks(&mut self) -> Result<Result<Srt, Vec<ByteRange>>, NoSrt> {
-        let rest = |b: &Block| ByteRange {
-            start: b.window.end,
-            end: b.element.end,
-        };
-        let missing: Vec<ByteRange> = self
-            .blocks
-            .iter()
-            .filter(|b| b.element.end > b.window.end)
-            .map(rest)
-            .filter(|&r| exact(&self.have, r).is_none())
-            .collect();
-        if !missing.is_empty() {
-            return Ok(Err(missing));
-        }
+    /// The SRT of the blocks found.
+    fn render(&mut self) -> Result<Srt, NoSrt> {
         let mut entries = Vec::with_capacity(self.blocks.len());
-        for block in &self.blocks {
-            let window = exact(&self.have, block.window).unwrap_or_default();
-            let from = usize::try_from(block.element.start - block.window.start)
-                .map_err(|_| corrupt(block.element.start, "block offset overflows"))?;
-            let mut element = window.get(from..).unwrap_or_default().to_vec();
-            if block.element.end > block.window.end {
-                element.extend_from_slice(exact(&self.have, rest(block)).unwrap_or_default());
-            }
-            element.truncate(usize::try_from(block.element.len()).unwrap_or(usize::MAX));
-            let (duration, frame) = frame(&element, block.element.start)?;
-            let text = clean(frame);
+        for block in &mut self.blocks {
+            let Some((offset, duration, text)) = block.found.take() else {
+                continue;
+            };
             if text.is_empty() {
                 continue;
             }
-            let start = block.time.saturating_mul(self.scale);
-            let end = block
-                .time
-                .saturating_add(duration)
-                .saturating_mul(self.scale);
             entries.push(SrtEntry {
-                start_ns: start,
-                end_ns: end,
-                offset: block.element.start,
+                start_ns: block.time.saturating_mul(self.scale),
+                end_ns: block
+                    .time
+                    .saturating_add(duration)
+                    .saturating_mul(self.scale),
+                offset,
                 text,
             });
         }
-        self.have.clear();
         if entries.is_empty() {
             return Err(NoSrt::NoText);
         }
-        Ok(Ok(render(self.track, entries)))
+        Ok(render(self.track, entries))
     }
+}
+
+/// What a block does after a round's checks.
+enum Next {
+    Found,
+    /// Read this range, which lies inside the block whichever candidate is true.
+    Read(ByteRange),
+    /// More than one candidate is left, and reading on could pass the true one's end.
+    Stuck,
+}
+
+impl Block {
+    /// Rules out the candidates the bytes read so far show are no block of `track`.
+    fn check(&mut self, track: u64, file_size: u64) {
+        for k in 0..CANDIDATES {
+            if self.possible & (1 << k) == 0 {
+                continue;
+            }
+            let at = self.start + k as u64;
+            let ok = match probe(self.bytes.get(k..).unwrap_or_default(), track) {
+                Probe::Invalid => false,
+                Probe::Need(n) => at.saturating_add(n as u64) <= file_size,
+                Probe::Whole(len) => {
+                    let element = self.bytes.get(k..k + len).unwrap_or_default();
+                    match frame(element, at) {
+                        Ok(_) => true,
+                        Err(no) => {
+                            self.refused = Some(no);
+                            false
+                        }
+                    }
+                }
+            };
+            if !ok {
+                self.possible &= !(1 << k);
+            }
+        }
+    }
+
+    /// Settles the block once one whole candidate is left, or says what to read next:
+    /// up to the nearest byte a candidate still needs, unless that passes the end of a
+    /// whole candidate, which might be the true block.
+    fn next(&mut self, track: u64, file_size: u64) -> Result<Next, NoSrt> {
+        if self.possible == 0 {
+            return Err(self.refused.take().unwrap_or(NoSrt::BlockNotFound {
+                cluster: self.cluster_at,
+            }));
+        }
+        // The whole candidate that ends first, as (start index, length), and how many.
+        let mut whole: Option<(usize, usize)> = None;
+        let mut wholes = 0;
+        let mut need: Option<u64> = None;
+        for k in (0..CANDIDATES).filter(|&k| self.possible & (1 << k) != 0) {
+            let at = self.start + k as u64;
+            match probe(self.bytes.get(k..).unwrap_or_default(), track) {
+                Probe::Whole(len) => {
+                    wholes += 1;
+                    if whole.is_none_or(|(j, l)| k + len < j + l) {
+                        whole = Some((k, len));
+                    }
+                }
+                Probe::Need(n) => {
+                    let end = at.saturating_add(n as u64).min(file_size);
+                    need = Some(need.map_or(end, |e| e.min(end)));
+                }
+                Probe::Invalid => {}
+            }
+        }
+        if let (Some((k, len)), None, 1) = (whole, need, wholes) {
+            let at = self.start + k as u64;
+            let element = self.bytes.get(k..k + len).unwrap_or_default();
+            let (duration, frame) = frame(element, at)?;
+            self.found = Some((at, duration, clean(frame)));
+            self.bytes = Vec::new();
+            return Ok(Next::Found);
+        }
+        let held = self.start + self.bytes.len() as u64;
+        let cap = whole.map(|(k, len)| self.start + (k + len) as u64);
+        match (need, cap) {
+            (Some(end), Some(cap)) if end > cap => Ok(Next::Stuck),
+            (Some(end), _) if end > held => Ok(Next::Read(ByteRange { start: held, end })),
+            _ => Ok(Next::Stuck),
+        }
+    }
+}
+
+/// The end of the chunk of blocks from `from`: [`CHUNK`] blocks, then on to the end of
+/// the last one's Cluster.
+fn chunk_end(blocks: &[Block], from: usize) -> usize {
+    let mut to = from.saturating_add(CHUNK).min(blocks.len());
+    while let (Some(last), Some(next)) = (
+        to.checked_sub(1).and_then(|i| blocks.get(i)),
+        blocks.get(to),
+    ) {
+        if last.cluster_at != next.cluster_at {
+            break;
+        }
+        to += 1;
+    }
+    to
 }
 
 /// An SRT entry before numbering.
@@ -545,62 +630,6 @@ fn timestamp_scale(bytes: &[u8], at: u64) -> Result<u64, NoSrt> {
     Ok(scale)
 }
 
-/// The block element of `len` bytes at `start`, when it fits the read cap and the file.
-fn element(start: u64, len: u64, file_size: u64) -> Result<ByteRange, NoSrt> {
-    if len > BLOCK_MAX {
-        return Err(corrupt(start, "a subtitle block over its 1 MB read cap"));
-    }
-    let end = start
-        .checked_add(len)
-        .filter(|&end| end <= file_size)
-        .ok_or_else(|| truncated(start, "a block runs past the end of the file"))?;
-    Ok(ByteRange { start, end })
-}
-
-/// Where one block could start: a bit per candidate, and each valid candidate's length.
-#[derive(Default)]
-struct Candidates {
-    mask: u8,
-    lens: [u64; CANDIDATES],
-}
-
-/// Each Cluster's header length past its 5-byte minimum, as the candidate index its
-/// blocks start at; `None` when it cannot be told.
-///
-/// Every block of one Cluster sits behind the same header, so a length must be valid for
-/// all of them; a Cluster without one is left out (its blocks are not where the Cues
-/// point). When several lengths stay valid, the one every decided Cluster shares decides,
-/// as muxers write all Cluster sizes the same width; without such a length the Cluster is
-/// ambiguous. A false candidate needs bytes that read as a block header of the track, so
-/// one Cluster with a single subtitle block may have two.
-fn header_lengths(blocks: &[Block], found: &[Candidates]) -> BTreeMap<u64, Option<usize>> {
-    let mut masks: BTreeMap<u64, u8> = BTreeMap::new();
-    for (block, valid) in blocks.iter().zip(found) {
-        *masks.entry(block.cluster_at).or_insert(u8::MAX) &= valid.mask;
-    }
-    let decided: BTreeSet<u32> = masks
-        .values()
-        .filter(|mask| mask.is_power_of_two())
-        .map(|mask| mask.trailing_zeros())
-        .collect();
-    let shared = match decided.iter().collect::<Vec<_>>()[..] {
-        [&k] => Some(k),
-        _ => None,
-    };
-    masks
-        .into_iter()
-        .filter(|&(_, mask)| mask != 0)
-        .map(|(cluster, mask)| {
-            let k = if mask.is_power_of_two() {
-                Some(mask.trailing_zeros())
-            } else {
-                shared.filter(|&k| mask & (1 << k) != 0)
-            };
-            (cluster, k.and_then(|k| usize::try_from(k).ok()))
-        })
-        .collect()
-}
-
 /// Every block of `track`, from its cues, once they are known to cover all its frames.
 fn located(mkv: &Mkv, track: &Track, file_size: u64) -> Result<Vec<Block>, NoSrt> {
     let number = track.number;
@@ -639,46 +668,88 @@ fn located(mkv: &Mkv, track: &Track, file_size: u64) -> Result<Vec<Block>, NoSrt
                 .ok_or(NoSrt::BlockNotFound {
                     cluster: cluster_at,
                 })?;
-            let end = start
-                .saturating_add(CLUSTER_HEADER_MAX - CLUSTER_HEADER_MIN + BLOCK_PROBE)
-                .min(file_size);
             Ok(Block {
                 cluster_at,
                 time,
-                window: ByteRange { start, end },
-                element: ByteRange::default(),
+                start,
+                bytes: Vec::new(),
+                possible: u8::MAX,
+                refused: None,
+                found: None,
             })
         })
         .collect()
 }
 
-/// The length of the block element that starts `bytes` when it is one of `track`: a
-/// known-size `SimpleBlock`, or a known-size `BlockGroup` whose first child is a
-/// known-size `Block` inside it. Only its headers need to be in `bytes`.
-fn candidate(bytes: &[u8], track: u64) -> Option<u64> {
-    let (id, header, size) = element_header(bytes).ok()?;
-    let size = size?;
-    let body = bytes.get(header..)?;
-    let block = match id {
-        SIMPLE_BLOCK => (body, size),
-        BLOCK_GROUP => {
-            let (child, child_header, child_size) = element_header(body).ok()?;
-            let child_size = child_size?;
-            let fits = u64::try_from(child_header).ok()?.checked_add(child_size)? <= size;
-            if child != BLOCK || !fits {
-                return None;
-            }
-            (body.get(child_header..)?, child_size)
-        }
-        _ => return None,
-    };
-    let (number, len) = vint(block.0).ok()?;
-    // A block holds its track number, a 2-byte timestamp and its flags.
-    let least = u64::try_from(len).ok()?.checked_add(3)?;
-    if number != track || block.1 < least {
-        return None;
+/// What the `BlockGroup` of `track` that may start `b`, the bytes read from that start,
+/// is so far: a known-size `BlockGroup` of at most [`BLOCK_MAX`] bytes whose first child
+/// is a known-size `Block` of `track` inside it. A `SimpleBlock` has no `BlockDuration`,
+/// so it is never one. Each [`Probe::Need`] lies inside any valid block at this start.
+fn probe(b: &[u8], track: u64) -> Probe {
+    let need = |n: usize| (b.len() < n).then_some(Probe::Need(n));
+    let size_len = |first: u8| (first != 0).then(|| first.leading_zeros() as usize + 1);
+    if let Some(need) = need(MIN_BLOCK) {
+        return need;
     }
-    u64::try_from(header).ok()?.checked_add(size)
+    if b[0] != BLOCK_GROUP {
+        return Probe::Invalid;
+    }
+    let Some(len) = size_len(b[1]) else {
+        return Probe::Invalid;
+    };
+    if let Some(need) = need(1 + len) {
+        return need;
+    }
+    let Ok((_, header, Some(size))) = element_header(b) else {
+        return Probe::Invalid;
+    };
+    let Some(total) = usize::try_from(size)
+        .ok()
+        .filter(|_| size <= BLOCK_MAX)
+        .and_then(|size| size.checked_add(header))
+        .filter(|&total| total >= MIN_BLOCK)
+    else {
+        return Probe::Invalid;
+    };
+    // The Block, first in the group.
+    if let Some(need) = need(header + 2) {
+        return need;
+    }
+    if b[header] != BLOCK {
+        return Probe::Invalid;
+    }
+    let Some(len) = size_len(b[header + 1]) else {
+        return Probe::Invalid;
+    };
+    if let Some(need) = need(header + 1 + len) {
+        return need;
+    }
+    let Ok((_, child_header, Some(child_size))) = element_header(&b[header..]) else {
+        return Probe::Invalid;
+    };
+    let body = header + child_header;
+    let fits = usize::try_from(child_size)
+        .ok()
+        .and_then(|size| body.checked_add(size))
+        .is_some_and(|end| end <= total);
+    if !fits {
+        return Probe::Invalid;
+    }
+    // Its track number, then a 2-byte timestamp and flags.
+    if let Some(need) = need(body + 1) {
+        return need;
+    }
+    let Some(len) = size_len(b[body]) else {
+        return Probe::Invalid;
+    };
+    if let Some(need) = need(body + len) {
+        return need;
+    }
+    match vint(&b[body..]) {
+        Ok((number, _)) if number == track && child_size >= len as u64 + 3 => {}
+        _ => return Probe::Invalid,
+    }
+    need(total).unwrap_or(Probe::Whole(total))
 }
 
 /// The duration and frame of the whole block element `element` at offset `at`.
@@ -693,7 +764,7 @@ fn frame(element: &[u8], at: u64) -> Result<(u64, &[u8]), NoSrt> {
         for child in children(body, at.saturating_add(header as u64)) {
             let child = child.map_err(NoSrt::Unreadable)?;
             match child.id {
-                BLOCK if block.is_none() => block = Some(child.body),
+                id if id == u32::from(BLOCK) && block.is_none() => block = Some(child.body),
                 BLOCK_DURATION => duration = Some(child.uint().map_err(NoSrt::Unreadable)?),
                 _ => {}
             }
@@ -723,17 +794,6 @@ fn covering(have: &BTreeMap<u64, Vec<u8>>, range: ByteRange) -> Option<(u64, &[u
         .rev()
         .find(|(at, bytes)| at.saturating_add(bytes.len() as u64) >= range.end)
         .map(|(at, bytes)| (*at, bytes.as_slice()))
-}
-
-/// The buffer passed in for exactly `range`, or a longer one from its start.
-fn exact(have: &BTreeMap<u64, Vec<u8>>, range: ByteRange) -> Option<&[u8]> {
-    have.get(&range.start)
-        .filter(|bytes| bytes.len() as u64 >= range.len())
-        .map(|bytes| {
-            bytes
-                .get(..usize::try_from(range.len()).unwrap_or(usize::MAX))
-                .unwrap_or(bytes)
-        })
 }
 
 #[cfg(test)]
@@ -802,46 +862,69 @@ mod tests {
     }
 
     #[test]
-    fn block_candidates_must_be_whole_headers_of_the_track() {
-        // SimpleBlock of track 5: size 4, track 0x85, timestamp, flags.
-        assert_eq!(candidate(&[0xA3, 0x84, 0x85, 0, 0, 0x80], 5), Some(6));
-        assert_eq!(candidate(&[0xA3, 0x84, 0x85, 0, 0, 0x80], 4), None);
-        // Too short to hold a track number, timestamp and flags.
-        assert_eq!(candidate(&[0xA3, 0x83, 0x85, 0, 0], 5), None);
-        // Unknown size.
-        assert_eq!(candidate(&[0xA3, 0xFF, 0x85, 0, 0, 0x80], 5), None);
-        // BlockGroup: Block first, then BlockDuration.
-        let group = [0xA0, 0x89, 0xA1, 0x84, 0x85, 0, 0, 0, 0x9B, 0x81, 0x10];
-        assert_eq!(candidate(&group, 5), Some(11));
-        // Only the headers need to be there.
-        assert_eq!(candidate(&group[..5], 5), Some(11));
+    fn a_block_is_probed_header_by_header_up_to_its_end() {
+        // BlockGroup of track 5: a Block (track 0x85, timestamp, flags, "hi"), then a
+        // BlockDuration.
+        let group = [
+            0xA0, 0x8B, 0xA1, 0x86, 0x85, 0, 0, 0, b'h', b'i', 0x9B, 0x81, 0x10,
+        ];
+        assert_eq!(probe(&group, 5), Probe::Whole(13));
+        // Each need lies inside the group.
+        assert_eq!(probe(&[], 5), Probe::Need(MIN_BLOCK));
+        assert_eq!(probe(&group[..9], 5), Probe::Need(MIN_BLOCK));
+        assert_eq!(probe(&group[..12], 5), Probe::Need(13));
+        assert_eq!(probe(&group, 4), Probe::Invalid, "another track");
+        let pad = |mut bytes: Vec<u8>| {
+            bytes.resize(16, 0);
+            bytes
+        };
+        // A SimpleBlock has no BlockDuration.
+        assert_eq!(
+            probe(&pad(vec![0xA3, 0x86, 0x85, 0, 0, 0x80, b'h', b'i']), 5),
+            Probe::Invalid
+        );
         // BlockDuration first: the Block is not the first child.
         let late = [0xA0, 0x89, 0x9B, 0x81, 0x10, 0xA1, 0x84, 0x85, 0, 0, 0];
-        assert_eq!(candidate(&late, 5), None);
-        // A Block larger than its group.
-        assert_eq!(candidate(&[0xA0, 0x84, 0xA1, 0x84, 0x85, 0, 0, 0], 5), None);
-        for bytes in [&[][..], &[0xA3], &[0xEC, 0x84, 0x85, 0, 0, 0x80], &[0; 8]] {
-            assert_eq!(candidate(bytes, 5), None, "{bytes:x?}");
+        assert_eq!(probe(&late, 5), Probe::Invalid);
+        // A Block larger than its group, a group shorter than any block, unknown sizes.
+        let big = pad(vec![0xA0, 0x8A, 0xA1, 0x8A, 0x85, 0, 0, 0]);
+        assert_eq!(probe(&big, 5), Probe::Invalid);
+        assert_eq!(
+            probe(&pad(vec![0xA0, 0x84, 0xA1, 0x82, 0x85, 0]), 5),
+            Probe::Invalid
+        );
+        assert_eq!(
+            probe(&pad(vec![0xA0, 0xFF, 0xA1, 0x84, 0x85]), 5),
+            Probe::Invalid
+        );
+        // Over the 1 MB read cap: refused before its end is asked for.
+        let huge = pad(vec![0xA0, 0x10, 0x0F, 0x42, 0x41, 0xA1, 0x84, 0x85]);
+        assert_eq!(probe(&huge, 5), Probe::Invalid);
+        let at_cap = pad(vec![
+            0xA0, 0x10, 0x0F, 0x42, 0x40, 0xA1, 0x84, 0x85, 0, 0, 0,
+        ]);
+        assert_eq!(probe(&at_cap, 5), Probe::Need(5 + 1_000_000));
+        for bytes in [&[0xEC; 16][..], &[0; 16]] {
+            assert_eq!(probe(bytes, 5), Probe::Invalid, "{bytes:x?}");
         }
     }
 
     #[test]
-    fn a_block_over_the_read_cap_or_past_the_file_is_refused() {
-        assert_eq!(
-            element(100, BLOCK_MAX, u64::MAX),
-            Ok(ByteRange {
-                start: 100,
-                end: 100 + BLOCK_MAX
-            })
-        );
-        assert_eq!(
-            element(100, BLOCK_MAX + 1, u64::MAX),
-            Err(corrupt(100, "a subtitle block over its 1 MB read cap"))
-        );
-        assert_eq!(
-            element(100, 50, 149),
-            Err(truncated(100, "a block runs past the end of the file"))
-        );
+    fn chunks_end_at_a_clusters_end() {
+        let block = |cluster_at| Block {
+            cluster_at,
+            time: 0,
+            start: 0,
+            bytes: Vec::new(),
+            possible: u8::MAX,
+            refused: None,
+            found: None,
+        };
+        let mut blocks: Vec<Block> = (0..CHUNK as u64 - 1).map(block).collect();
+        blocks.extend([block(500), block(500), block(500), block(600)]);
+        assert_eq!(chunk_end(&blocks, 0), CHUNK + 2);
+        assert_eq!(chunk_end(&blocks, CHUNK + 2), CHUNK + 3);
+        assert_eq!(chunk_end(&blocks[..3], 0), 3);
     }
 
     #[test]
@@ -891,39 +974,6 @@ mod tests {
             located(&mkv(vec![position(3, None)]), &track, 1 << 20).err(),
             Some(NoSrt::NoBlockPosition { track: 3 })
         );
-    }
-
-    #[test]
-    fn a_cluster_header_length_must_fit_every_block_or_the_shared_one() {
-        let block = |cluster_at| Block {
-            cluster_at,
-            time: 0,
-            window: ByteRange::default(),
-            element: ByteRange::default(),
-        };
-        let valid = |mask| Candidates {
-            mask,
-            lens: [0; CANDIDATES],
-        };
-        let blocks = [block(100), block(100), block(200), block(300), block(400)];
-        let found = [
-            valid(0b1000_0001),
-            valid(0b1000_0010),
-            valid(0b1100_0000),
-            valid(0b0000_0011),
-            valid(0b1000_0000),
-        ];
-        let lengths = header_lengths(&blocks, &found);
-        // Cluster 100: only 7 fits both blocks; 400 decides 7 alone too.
-        assert_eq!(lengths[&100], Some(7));
-        assert_eq!(lengths[&400], Some(7));
-        // Cluster 200: 6 or 7, and 7 is the decided Clusters' length.
-        assert_eq!(lengths[&200], Some(7));
-        // Cluster 300: neither 0 nor 1 is the shared length.
-        assert_eq!(lengths[&300], None);
-        // No length fits both blocks: the Cluster is left out.
-        let lengths = header_lengths(&blocks[..2], &[valid(0b01), valid(0b10)]);
-        assert!(lengths.is_empty());
     }
 
     #[test]

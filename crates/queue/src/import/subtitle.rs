@@ -35,7 +35,7 @@ pub(super) async fn make(job: &Arc<Job>, outputs: &[Output]) -> Vec<Option<Vec<u
             let (file, volume) = file?;
             let started = Instant::now();
             match read(&job, &volume, &held).await {
-                Ok((srt, read_bytes)) => {
+                Ok((srt, read_bytes, rounds)) => {
                     tracing::debug!(
                         target: "infinidysk_queue::import",
                         file,
@@ -43,6 +43,7 @@ pub(super) async fn make(job: &Arc<Job>, outputs: &[Output]) -> Vec<Option<Vec<u
                         entries = srt.entries,
                         bytes = srt.text.len(),
                         read_bytes,
+                        rounds,
                         elapsed_ms = elapsed_ms(started),
                         "made the file's English SRT from its subtitle blocks"
                     );
@@ -93,44 +94,61 @@ fn names(outputs: &[Output]) -> Vec<bool> {
         .collect()
 }
 
-/// Drives the reader over `volume`; the SRT and the bytes read, or why there is none.
+/// Drives the reader over `volume`; the SRT, the bytes read and the rounds, or why
+/// there is none.
+///
+/// The reader reads each block in small rounds, so the articles a round fetched stay
+/// with the job until a round no longer touches them, and the rest go at the end: a long
+/// track touches thousands, and nothing reads them again.
+// ponytail: an encrypted volume names no segments here, so its articles stay held until
+// the import ends. Upgrade path: map plaintext ranges to posted ones as `read_chain` does.
 async fn read(
     job: &Arc<Job>,
     volume: &Arc<Volume>,
     held: &Arc<HashSet<String>>,
-) -> Result<(Srt, u64), String> {
+) -> Result<(Srt, u64, u64), String> {
     let mut reader = Reader::new(volume.plain_size());
     let mut read = Vec::new();
     let mut read_bytes = 0u64;
-    loop {
+    let mut rounds = 0u64;
+    // Articles the last round fetched that the job did not hold before this step.
+    let mut kept: HashSet<String> = HashSet::new();
+    let done = loop {
         match reader.next(&read) {
-            Step::Done(done) => {
-                return done
-                    .map(|srt| (srt, read_bytes))
-                    .map_err(|no| no.to_string());
-            }
+            Step::Done(done) => break done.map_err(|no| no.to_string()),
             Step::Need(ranges) => {
+                rounds += 1;
                 read_bytes += ranges.iter().map(|r| r.len()).sum::<u64>();
-                read = fetch(job, volume, ranges, held).await?;
+                let mut touched = HashSet::new();
+                let fetched = fetch(job, volume, ranges, held, &mut touched).await;
+                forget(job, kept.difference(&touched));
+                kept = touched;
+                match fetched {
+                    Ok(bytes) => read = bytes,
+                    Err(error) => break Err(error),
+                }
             }
         }
-    }
+    };
+    forget(job, kept.iter());
+    done.map(|srt| (srt, read_bytes, rounds))
 }
 
 /// The bytes of `ranges`. A range joins the group before it when its first article is one
 /// that group's ranges cover, so one article is never fetched twice at once nor let go
 /// while another group reads it: groups run concurrently, the ranges of one group one
-/// after another. Volumes that name no segments group by `start / article_size`.
+/// after another. Volumes that name no segments group by `start / article_size`. Puts the
+/// articles the ranges touch that are not `held` in `touched`.
 async fn fetch(
     job: &Arc<Job>,
     volume: &Arc<Volume>,
     mut ranges: Vec<ByteRange>,
-    held: &Arc<HashSet<String>>,
+    held: &HashSet<String>,
+    touched: &mut HashSet<String>,
 ) -> Result<Vec<(u64, Vec<u8>)>, String> {
     ranges.sort_by_key(|r| r.start);
     let article = volume.article_size().max(1);
-    // Each range with the article ids it covers.
-    let mut groups: Vec<Vec<(ByteRange, Vec<String>)>> = Vec::new();
+    let mut groups: Vec<Vec<ByteRange>> = Vec::new();
     // The article ids the last group's ranges cover.
     let mut covered: HashSet<String> = HashSet::new();
     for range in ranges {
@@ -138,24 +156,25 @@ async fn fetch(
         let joins = match (groups.last(), first.first()) {
             (None, _) => false,
             (Some(_), Some(id)) => covered.contains(id),
-            (Some(group), None) => group[0].0.start / article == range.start / article,
+            (Some(group), None) => group[0].start / article == range.start / article,
         };
         if !joins {
             covered.clear();
             groups.push(Vec::new());
         }
         let ids = volume.segment_ids(range.start..range.end);
-        covered.extend(ids.iter().cloned());
+        touched.extend(ids.iter().filter(|id| !held.contains(*id)).cloned());
+        covered.extend(ids);
         if let Some(group) = groups.last_mut() {
-            group.push((range, ids));
+            group.push(range);
         }
     }
     let groups = join_all(groups.into_iter().map(|group| {
-        let (job, volume, held) = (Arc::clone(job), Arc::clone(volume), Arc::clone(held));
+        let (job, volume) = (Arc::clone(job), Arc::clone(volume));
         async move {
             let mut out = Vec::with_capacity(group.len());
             let mut failed = None;
-            for (range, _) in &group {
+            for range in &group {
                 match volume.read(&job, range.start, range.len()).await {
                     Ok(bytes) if bytes.len() as u64 == range.len() => {
                         out.push((range.start, bytes));
@@ -175,7 +194,6 @@ async fn fetch(
                     }
                 }
             }
-            forget(&job, &group, &held);
             failed.map_or(Ok(out), Err)
         }
     }))
@@ -187,17 +205,10 @@ async fn fetch(
     Ok(read)
 }
 
-/// Lets go of the articles `group` fetched that the job did not hold before this step:
-/// nothing reads them again, and a long track touches thousands.
-// ponytail: an encrypted volume names no segments here, so its articles stay held until
-// the import ends. Upgrade path: map plaintext ranges to posted ones as `read_chain` does.
-fn forget(job: &Job, group: &[(ByteRange, Vec<String>)], held: &HashSet<String>) {
-    let ids: Vec<&String> = group
-        .iter()
-        .flat_map(|(_, ids)| ids)
-        .filter(|id| !held.contains(*id))
-        .collect();
-    if ids.is_empty() {
+/// Lets go of the articles `ids`, which this step fetched.
+fn forget<'a>(job: &Job, ids: impl Iterator<Item = &'a String>) {
+    let mut ids = ids.peekable();
+    if ids.peek().is_none() {
         return;
     }
     let mut bodies = job.bodies();

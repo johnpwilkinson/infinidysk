@@ -332,6 +332,36 @@ async fn check_slots_follow_a_retire() {
 }
 
 #[tokio::test]
+async fn a_cancelled_waiter_leaves_no_slot_behind_a_narrowing() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let downloads = Downloads::new(8);
+    let client = Client::new([provider_with(port, 0, None, &downloads, 2)]);
+    let first = client.check_slot().await;
+    let second = client.check_slot().await;
+    let mut third = Box::pin(client.check_slot());
+    assert!(
+        waits(&mut third.as_mut()).await,
+        "a third slot on two connections"
+    );
+    // The freed slot goes to the waiter, which is not polled again before the narrowing
+    // and is then cancelled, as an import that stops while it waits.
+    drop(first);
+    client.replace([provider_with(port, 0, None, &downloads, 1)]);
+    drop(third);
+    let next = client.check_slot();
+    tokio::pin!(next);
+    assert!(
+        waits(&mut next).await,
+        "a slot on one connection while the second is still held"
+    );
+    drop(second);
+    let _next = tokio::time::timeout(Duration::from_secs(1), next)
+        .await
+        .expect("the held slot freed makes room");
+}
+
+#[tokio::test]
 async fn a_freed_check_slot_goes_to_the_oldest_waiter() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();

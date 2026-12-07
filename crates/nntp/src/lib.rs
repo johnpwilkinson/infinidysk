@@ -4,6 +4,7 @@ mod article;
 mod bandwidth;
 mod breaker;
 pub mod catalog;
+mod checks;
 mod client;
 mod connection;
 mod downloads;
@@ -24,7 +25,8 @@ use bytes::Bytes;
 
 pub use article::{Body, Expect, MAX_DECODED_LEN, Placement};
 pub use bandwidth::Bandwidth;
-pub use client::{BodySink, CheckSlot, Client, Lease, Provider, RepairKey, RepairLookup};
+pub use checks::CheckSlot;
+pub use client::{BodySink, Client, Lease, Provider, RepairKey, RepairLookup};
 pub use connection::{
     Connection, ConnectionStats, Endpoint, Phase, Progress, ProviderRoute, Streamed, Timing,
     TlsMode,

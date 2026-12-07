@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::article::{Body, Expect, Placement};
 use crate::breaker::{Breaker, Outcome};
+use crate::checks::{CheckSlot, Checks};
 use crate::connection::validate_message_id;
 use crate::downloads::Downloads;
 use crate::missing::Missing;
@@ -70,53 +71,6 @@ pub struct Client {
     retired: Mutex<Vec<Weak<Downloads>>>,
     /// Import article checks' slots; see [`Client::check_slot`].
     checks: Arc<Checks>,
-}
-
-/// The check slots: one semaphore whose permits follow the width, so slots held across a
-/// change still count against it.
-struct Checks {
-    size: Mutex<Size>,
-    slots: Arc<tokio::sync::Semaphore>,
-}
-
-#[derive(Default)]
-struct Size {
-    width: usize,
-    /// Permits a narrower width took back while they were held; each is forgotten when
-    /// its slot drops, in place of being freed.
-    owed: usize,
-}
-
-/// One of the import article checks' slots; see [`Client::check_slot`]. Dropping it
-/// frees the slot.
-#[must_use = "the slot is freed when dropped"]
-pub struct CheckSlot {
-    permit: Option<tokio::sync::OwnedSemaphorePermit>,
-    checks: Arc<Checks>,
-}
-
-impl Drop for CheckSlot {
-    #[allow(
-        clippy::significant_drop_tightening,
-        reason = "the permit is freed under the lock on purpose"
-    )]
-    fn drop(&mut self) {
-        let Some(permit) = self.permit.take() else {
-            return;
-        };
-        // Under the lock, so a resize never sees a permit between owed and freed.
-        let mut size = self
-            .checks
-            .size
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if size.owed > 0 {
-            size.owed -= 1;
-            permit.forget();
-        } else {
-            drop(permit);
-        }
-    }
 }
 
 /// Exclusive use of the providers for a diagnostic: background requests wait at
@@ -183,10 +137,7 @@ impl Client {
             preempt: Arc::default(),
             admitted: Arc::default(),
             retired: Mutex::default(),
-            checks: Arc::new(Checks {
-                size: Mutex::default(),
-                slots: Arc::new(tokio::sync::Semaphore::new(0)),
-            }),
+            checks: Arc::default(),
         };
         client.replace(providers);
         client
@@ -257,23 +208,10 @@ impl Client {
     }
 
     /// Sizes the check slots at the current providers' first level, read under the slots'
-    /// lock so the last of concurrent swaps sets the width. A wider level adds permits, first
-    /// paying back any still owed; a narrower one forgets free permits and owes the rest,
-    /// so slots held across the change keep counting and waiters keep their places.
+    /// lock so the last of concurrent swaps sets the width.
     fn resize_checks(&self) {
-        let checks = &self.checks;
-        let mut size = checks.size.lock().unwrap_or_else(PoisonError::into_inner);
-        let width = max_connections(&self.snapshot()).max(1);
-        if width > size.width {
-            let more = width - size.width;
-            let paid = more.min(size.owed);
-            size.owed -= paid;
-            checks.slots.add_permits(more - paid);
-        } else {
-            let fewer = size.width - width;
-            size.owed += fewer - checks.slots.forget_permits(fewer);
-        }
-        size.width = width;
+        self.checks
+            .resize(|| max_connections(&self.snapshot()).max(1));
     }
 
     /// Sets the [`BodySink`]; only the first call takes effect.
@@ -479,11 +417,7 @@ impl Client {
     /// How many [`check_slot`](Self::check_slot)s there are.
     #[must_use]
     pub fn check_width(&self) -> usize {
-        self.checks
-            .size
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .width
+        self.checks.width()
     }
 
     /// A slot for one import article-check request. Every import on this client shares
@@ -491,14 +425,7 @@ impl Client {
     /// last [`replace`](Self::replace). Slots go to waiters in the order they asked, so
     /// one check refilling its own requests does not starve another's.
     pub async fn check_slot(&self) -> CheckSlot {
-        let permit = Arc::clone(&self.checks.slots)
-            .acquire_owned()
-            .await
-            .expect("the check slots' semaphore is never closed");
-        CheckSlot {
-            permit: Some(permit),
-            checks: Arc::clone(&self.checks),
-        }
+        self.checks.acquire().await
     }
 
     fn snapshot(&self) -> Arc<[Entry]> {

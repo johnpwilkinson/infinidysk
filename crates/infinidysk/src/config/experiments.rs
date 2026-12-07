@@ -38,7 +38,7 @@ pub const EXPERIMENTS: [Experiment; 5] = [
     Experiment {
         name: TRACK_FILTER,
         title: "Hide surplus subtitle tracks",
-        description: "Matroska files with more than 8 subtitle tracks are served with only their English subtitle tracks: the first one and any forced ones. The others are hidden without moving a byte, so players that stall on many subtitle tracks can direct-play the file. Each file's change is worked out when it is imported.",
+        description: "When a Matroska file with more than 8 subtitle tracks is imported, works out how to hide all but its English subtitle tracks (the first one and any forced ones) without moving a byte, and stores that with the file. Files are still served unchanged.",
     },
 ];
 

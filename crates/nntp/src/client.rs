@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::article::{Body, Expect, Placement};
 use crate::breaker::{Breaker, Outcome};
+use crate::checks::{CheckSlot, Checks};
 use crate::connection::validate_message_id;
 use crate::downloads::Downloads;
 use crate::missing::Missing;
@@ -68,6 +69,8 @@ pub struct Client {
     /// Download budgets a [`Client::replace`] swapped out. Requests admitted under them can
     /// still hold their slots, which the current budget does not count.
     retired: Mutex<Vec<Weak<Downloads>>>,
+    /// Import article checks' slots; see [`Client::check_slot`].
+    checks: Arc<Checks>,
 }
 
 /// Exclusive use of the providers for a diagnostic: background requests wait at
@@ -134,6 +137,7 @@ impl Client {
             preempt: Arc::default(),
             admitted: Arc::default(),
             retired: Mutex::default(),
+            checks: Arc::default(),
         };
         client.replace(providers);
         client
@@ -199,7 +203,15 @@ impl Client {
             }
         }
         drop(retired);
+        self.resize_checks();
         previous
+    }
+
+    /// Sizes the check slots at the current providers' first level, read under the slots'
+    /// lock so the last of concurrent swaps sets the width.
+    fn resize_checks(&self) {
+        self.checks
+            .resize(|| max_connections(&self.snapshot()).max(1));
     }
 
     /// Sets the [`BodySink`]; only the first call takes effect.
@@ -399,13 +411,21 @@ impl Client {
     /// Connection limit of the first priority level.
     #[must_use]
     pub fn max_connections(&self) -> usize {
-        let providers = self.snapshot();
-        let level = providers.iter().map(|e| e.provider.priority).min();
-        providers
-            .iter()
-            .filter(|e| Some(e.provider.priority) == level)
-            .map(|e| e.provider.pool.max_connections())
-            .sum()
+        max_connections(&self.snapshot())
+    }
+
+    /// How many [`check_slot`](Self::check_slot)s there are.
+    #[must_use]
+    pub fn check_width(&self) -> usize {
+        self.checks.width()
+    }
+
+    /// A slot for one import article-check request. Every import on this client shares
+    /// one width: [`max_connections`](Self::max_connections), at least one, as of the
+    /// last [`replace`](Self::replace). Slots go to waiters in the order they asked, so
+    /// one check refilling its own requests does not starve another's.
+    pub async fn check_slot(&self) -> CheckSlot {
+        self.checks.acquire().await
     }
 
     fn snapshot(&self) -> Arc<[Entry]> {
@@ -947,6 +967,16 @@ impl Client {
         };
         (Err(error), retired)
     }
+}
+
+/// Connection limit of the first priority level of `providers`.
+fn max_connections(providers: &[Entry]) -> usize {
+    let level = providers.iter().map(|e| e.provider.priority).min();
+    providers
+        .iter()
+        .filter(|e| Some(e.provider.priority) == level)
+        .map(|e| e.provider.pool.max_connections())
+        .sum()
 }
 
 /// Two misplaced copies are posted at the same place with the same length.

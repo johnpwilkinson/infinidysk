@@ -1,5 +1,6 @@
-//! Article requests of an import: bodies and STATs, each holding one of the job's request
-//! slots (a per-job concurrency limit), and the bounded join that runs them. Only body
+//! Article requests of an import: bodies, each holding one of the job's request slots (a
+//! per-job concurrency limit), the article check's STATs, each holding one of the client's
+//! check slots (shared by every import), and the bounded join that runs them. Only body
 //! fetches count against an inspection's article budget.
 
 use std::future::Future;
@@ -10,7 +11,7 @@ use tokio::task::JoinSet;
 use super::{Error, Job, STAT_ATTEMPTS, WINDOW};
 
 /// Runs `futures` concurrently, returning results in input order. Requests are bounded by
-/// the job's budget in [`fetch`] and [`stat`], so nested calls do not multiply it.
+/// the slots [`fetch`] and [`stat`] take, so nested calls do not multiply them.
 /// At most [`WINDOW`] of them run at once.
 pub(super) async fn join_all<'a, T, F, I>(futures: I) -> Vec<T>
 where
@@ -89,10 +90,11 @@ pub(super) async fn fetch(job: &Job, id: &str, begin: Option<u64>) -> Result<Opt
     }
 }
 
-/// Whether any provider has the article; inconclusive answers are retried.
+/// Whether any provider has the article, for the article check; inconclusive answers are
+/// retried.
 pub(super) async fn stat(job: &Job, id: &str) -> Result<bool, Error> {
     use infinidysk_nntp::Error as E;
-    let (_slot, probe) = job.slot().await;
+    let (_slot, probe) = job.check_slot().await;
     let mut attempt = 0;
     let found = loop {
         job.progress.request();

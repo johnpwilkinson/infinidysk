@@ -300,9 +300,15 @@ pub(super) async fn track_filter_blobs_live_and_die_with_their_item(db: &Db, url
     );
     assert!(db.blob_ids().await.expect("query").contains(&filter));
 
+    // With a retention the NZB stays a while, but the outcome goes at once with its file.
+    db.set_nzb_retention_days(1);
     db.delete_item(clip.id).await.expect("delete");
     let blobs = db.blob_ids().await.expect("query");
     assert!(!blobs.contains(&filter), "it goes with its file");
     assert!(!blobs.contains(&metas[0]));
+    assert!(
+        blobs.contains(&job.nzb_blob),
+        "the NZB is kept for its retention"
+    );
     assert_eq!(db.item(dir.id).await.expect("query"), None);
 }

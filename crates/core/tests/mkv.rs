@@ -859,3 +859,10 @@ fn a_short_cluster_header_is_read_without_its_body() {
         "{log:?} reaches past the 5-byte Cluster header at {cluster_at}"
     );
 }
+
+#[test]
+fn a_cut_shown_by_the_first_cluster_header_is_truncated() {
+    let (data, _) = short_cluster_file();
+    let (result, _) = read(&data[..data.len() - 20]);
+    assert!(matches!(result, Err(Error::Truncated { .. })), "{result:?}");
+}

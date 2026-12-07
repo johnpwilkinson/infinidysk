@@ -4,7 +4,9 @@
 //! decides which subtitle tracks to hide. It returns a [`Patch`]: edits of the same length
 //! as the bytes they replace (each hidden `TrackEntry` becomes a Void, and the Cues lose the
 //! points of hidden tracks), and the position of every block of a hidden track, whose
-//! one-byte element ID becomes a Void ID. The file size and every offset stay the same, so
+//! one-byte element ID becomes a Void ID. A cue point that names any hidden track is dropped
+//! whole, so a kept track's position in the same point (a video keyframe cued at the same
+//! time) goes with it. The file size and every offset stay the same, so
 //! byte ranges of the patched file line up with the original. When a patch cannot be made
 //! safely, it returns the reason as a [`NoPatch`]. It does no I/O.
 
@@ -106,7 +108,8 @@ const fn corrupt(offset: u64, reason: &'static str) -> NoPatch {
 /// The rule: only a file with more than [`SUBTITLE_THRESHOLD`] subtitle tracks is
 /// patched. It keeps the first English non-forced subtitle track and every English forced
 /// one, and hides every other subtitle track. Video, audio and other tracks are never
-/// hidden. A track is English when its language starts with `en`, in any case.
+/// hidden. A track is English when its language starts with `en`, in any case. A file with
+/// no English subtitle track has every subtitle track hidden.
 ///
 /// Every block of a hidden track must be located: the track needs a `NUMBER_OF_FRAMES`
 /// tag, every cue of the track a `CueRelativePosition`, and the distinct cued positions
@@ -227,9 +230,12 @@ fn located_blocks(mkv: &Mkv, cues: &Cues, track: &Track) -> Result<Vec<HiddenBlo
 
 /// The Cues element with only the cue points that name no hidden track: the Cues ID, a
 /// size field of the old one's length, the kept points' bytes in order, then one Void to
-/// the old length. `None` when nothing is dropped.
-// ponytail: the edit holds the whole rewritten Cues in memory, up to the reader's 64 MB
-// body cap. Upgrade path: describe it as kept ranges plus a Void header.
+/// the old length. `None` when nothing is dropped. A point that names any hidden track is
+/// dropped whole, with the positions of kept tracks it also holds.
+// ponytail: two copies of the Cues sit in memory, each up to the reader's 64 MB body cap:
+// the reader's `Cues.body` and this edit's rewritten Cues. Upgrade path: the reader keeps
+// only the kept points' ranges and the edit is described as those ranges plus a Void
+// header, both read from the file when the patch is applied.
 fn rewrite_cues(cues: &Cues, hidden: &BTreeSet<u64>) -> Result<Option<Edit>, NoPatch> {
     let element = cues.element;
     let bad = |reason| corrupt(element.start, reason);
@@ -544,6 +550,52 @@ mod tests {
             .unwrap();
         let mut expected = vec![0x1C, 0x53, 0xBB, 0x6B, 0x80, VOID, 0x92];
         expected.resize(5 + 20, 0);
+        assert_eq!(edit.bytes, expected);
+    }
+
+    #[test]
+    fn a_point_naming_a_hidden_track_is_dropped_whole() {
+        let position = |track| CuePosition {
+            track,
+            cluster_at: 0,
+            relative: Some(0),
+        };
+        // One point of track 1 (10 bytes), then one of tracks 1 and 3 (15 bytes).
+        let kept = point_bytes(1);
+        let shared = vec![
+            0xBB, 0x8D, 0xB3, 0x81, 0x00, 0xB7, 0x83, 0xF7, 0x81, 1, 0xB7, 0x83, 0xF7, 0x81, 3,
+        ];
+        let cues = Cues {
+            element: ByteRange {
+                start: 100,
+                end: 130,
+            },
+            body: [kept.clone(), shared].concat(),
+            points: vec![
+                CuePoint {
+                    time: 0,
+                    positions: vec![position(1)],
+                    range: ByteRange {
+                        start: 105,
+                        end: 115,
+                    },
+                },
+                CuePoint {
+                    time: 0,
+                    positions: vec![position(1), position(3)],
+                    range: ByteRange {
+                        start: 115,
+                        end: 130,
+                    },
+                },
+            ],
+        };
+        let edit = rewrite_cues(&cues, &[3].into()).unwrap().unwrap();
+        let mut expected = vec![0x1C, 0x53, 0xBB, 0x6B, 0x8A];
+        expected.extend(kept);
+        expected.extend([VOID, 0x8D]);
+        expected.resize(30, 0);
+        assert_eq!(edit.at, 100);
         assert_eq!(edit.bytes, expected);
     }
 

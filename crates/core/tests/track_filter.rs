@@ -15,6 +15,7 @@ const SEEK_HEAD: u32 = 0x114D_9B74;
 const SEEK: u32 = 0x4DBB;
 const SEEK_ID: u32 = 0x53AB;
 const TRACKS: u32 = 0x1654_AE6B;
+const TRACK_NUMBER: u32 = 0xD7;
 const CUES: u32 = 0x1C53_BB6B;
 const CUE_POINT: u32 = 0xBB;
 const CUE_TRACK_POSITIONS: u32 = 0xB7;
@@ -230,13 +231,14 @@ fn subtitle_numbers(file: &GeneratedMkv) -> Vec<u64> {
 }
 
 /// How the expected hashes were made, outside the worktree (for example in `$TMPDIR`),
-/// with the proof scripts in `~/Work/imac-media-server/research/`:
+/// with the proof scripts `mkv_track_void.py` and `mkv_block_void.py`, which are kept
+/// outside this repository, in `<research dir>`:
 ///
 /// 1. `INFINIDYSK_PROOF_FIXTURES=<dir> cargo test -p infinidysk-core --test track_filter
 ///    -- --ignored` writes `a.mkv` and `b.mkv` to `<dir>`; `shasum -a 256` of each is the
 ///    fixture hash.
 /// 2. For each: `cp a.mkv a-patched.mkv`, then
-///    `python3 -I ~/Work/imac-media-server/research/mkv_track_void.py a-patched.mkv --write`.
+///    `python3 -I <research dir>/mkv_track_void.py a-patched.mkv --write`.
 /// 3. Then `python3 -I -c "import runpy, sys; d = '<research dir>'; sys.path.insert(0, d);
 ///    import mkv_track_void; sys.argv = ['mkv_block_void.py', 'a.mkv', 'a-patched.mkv',
 ///    '--write']; runpy.run_path(d + '/mkv_block_void.py', run_name='__main__')"`.
@@ -305,6 +307,36 @@ fn english_forced_tracks_are_kept() {
         assert_eq!(patched[entry.clone()], file.data[entry]);
         assert!(patch.blocks.iter().all(|b| b.track != kept));
     }
+}
+
+#[test]
+fn no_english_subtitle_track_hides_every_subtitle_track() {
+    let mut spec = MkvSpec::many_subtitles(10, 1025);
+    for (i, subtitle) in spec.subtitles.iter_mut().enumerate() {
+        *subtitle = SubtitleSpec::new(Some(OTHER[i]), None, i == 1);
+    }
+    let file = spec.generate();
+    let patch = patch(&file.data).unwrap();
+    // Video (1) and audio (2) are kept.
+    check(&file, &patch, &(3..=12).collect::<Vec<_>>());
+}
+
+#[test]
+fn two_entries_with_one_track_number_are_refused() {
+    let mut file = MkvSpec::many_subtitles(10, 1025).generate();
+    // Track 6's 1-byte TrackNumber becomes 5.
+    let entry = range(&file.tracks[5].entry);
+    let number = find(
+        &children(&file.data, entry.start + 2, entry.end),
+        TRACK_NUMBER,
+    );
+    assert_eq!(file.data[number.2..number.3], [6]);
+    file.data[number.2] = 5;
+    let result = patch(&file.data);
+    assert!(
+        matches!(result, Err(NoPatch::Unreadable(Error::Corrupt { .. }))),
+        "{result:?}"
+    );
 }
 
 #[test]
@@ -478,6 +510,15 @@ fn byte_flips_never_panic() {
                     patch.apply(&mut data);
                 }
             }
+        }
+    }
+    // `apply` parses Cluster headers and blocks from the file it is given.
+    let patch = patch(&file.data).unwrap();
+    for at in range(&file.clusters) {
+        for flip in [0xFF, 0x01, 0x80] {
+            let mut data = file.data.clone();
+            data[at] ^= flip;
+            patch.apply(&mut data);
         }
     }
 }

@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 
 use infinidysk_core::mkv::{Error, Mkv, Reader, Step};
-use infinidysk_core::track_filter::{NoPatch, Patch, work_out};
+use infinidysk_core::track_filter::{Mode, NoPatch, Patch, work_out};
 use infinidysk_testkit::mkv::{CLUSTER_HEADER, TRACK_SUBTITLE};
 use infinidysk_testkit::{Corpus, GeneratedMkv, MkvSpec, SubtitleSpec};
 use sha2::{Digest, Sha256};
@@ -35,7 +35,7 @@ fn read(data: &[u8]) -> Result<Mkv, Error> {
 }
 
 fn patch(data: &[u8]) -> Result<Patch, NoPatch> {
-    work_out(read(data))
+    work_out(read(data), Mode::Hide)
 }
 
 /// Matroska codes that are not English, for Language-only subtitle tracks.

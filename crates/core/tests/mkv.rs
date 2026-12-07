@@ -314,17 +314,21 @@ fn seekhead_finds_cues_and_tags_after_the_clusters() {
     assert!(mkv.cues.is_some());
     assert!(!mkv.frames.is_empty());
     assert_reads_bounded(&file, &log);
-    // One 12-byte read of the first Cluster header and nothing else of the clusters.
+    // Only the first Cluster's 12-byte header is read, and nothing else of the clusters.
+    let header = ByteRange {
+        start: file.clusters.start,
+        end: file.clusters.start + CLUSTER_HEADER,
+    };
     let cluster_reads: Vec<_> = log
         .iter()
         .filter(|r| r.end > file.clusters.start && r.start < file.clusters.end)
         .collect();
-    assert_eq!(
-        cluster_reads,
-        [&ByteRange {
-            start: file.clusters.start,
-            end: file.clusters.start + CLUSTER_HEADER
-        }]
+    assert_eq!(cluster_reads.last(), Some(&&header));
+    assert!(
+        cluster_reads
+            .iter()
+            .all(|r| r.start >= header.start && r.end <= header.end),
+        "{cluster_reads:?}"
     );
 }
 

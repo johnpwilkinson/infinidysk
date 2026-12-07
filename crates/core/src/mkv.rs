@@ -48,8 +48,9 @@ const CUE_RELATIVE_POSITION: u32 = 0xF0;
 const CLUSTER: u32 = 0x1F43_B675;
 
 const EBML_ID: [u8; 4] = EBML.to_be_bytes();
-/// The longest element header: a 4-byte ID and an 8-byte size.
-const HEADER_MAX: u64 = 12;
+/// Room for any element ID and the first byte of its size, which give the header's length.
+/// It never passes the end of a Cluster's header, whose ID alone is 4 bytes.
+const HEADER_PROBE: u64 = 5;
 // ponytail: each element body is read whole, up to 64 MB. The Cues of a very long file
 // with many cued tracks can pass that. Upgrade path: parse Cues in chunks.
 const BODY_MAX: u64 = 64_000_000;
@@ -58,7 +59,8 @@ const BODY_MAX: u64 = 64_000_000;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mkv {
     pub tracks: Vec<Track>,
-    /// `NUMBER_OF_FRAMES` statistics tag by `TrackUID`. Empty when the file has no Tags.
+    /// `NUMBER_OF_FRAMES` statistics tag by `TrackUID`, from every Tags element in the head
+    /// or indexed by the `SeekHead`. Empty when the file has none.
     pub frames: BTreeMap<u64, u64>,
     /// `None` when the file has no Cues element the reader could find.
     pub cues: Option<Vec<CuePoint>>,
@@ -164,7 +166,8 @@ pub struct Reader {
     /// Start offsets of the elements whose bodies were read.
     read: BTreeSet<u64>,
     tracks: Option<Vec<Track>>,
-    frames: Option<BTreeMap<u64, u64>>,
+    /// From every Tags element read, the first count for each `TrackUID` winning.
+    frames: BTreeMap<u64, u64>,
     cues: Option<Vec<CuePoint>>,
 }
 
@@ -218,7 +221,7 @@ impl Reader {
             targets: VecDeque::new(),
             read: BTreeSet::new(),
             tracks: None,
-            frames: None,
+            frames: BTreeMap::new(),
             cues: None,
         }
     }
@@ -249,7 +252,7 @@ impl Reader {
                 }
                 Phase::Walk(pos) if pos >= self.segment.end => self.phase = Phase::Targets,
                 phase => {
-                    let need = self.need(phase);
+                    let need = self.need(phase, at, buf);
                     let Some(bytes) = cover(need, at, buf) else {
                         return Ok(Step::Need(need));
                     };
@@ -259,19 +262,25 @@ impl Reader {
         }
     }
 
-    fn header_range(&self, pos: u64) -> ByteRange {
-        ByteRange {
+    /// The header at `pos`: first [`HEADER_PROBE`] bytes, then, once `buf` holds them,
+    /// exactly the header's length, so a Cluster's body is never asked for.
+    fn header_range(&self, pos: u64, at: u64, buf: &[u8]) -> ByteRange {
+        let clip = |len: u64| ByteRange {
             start: pos,
-            end: pos.saturating_add(HEADER_MAX).min(self.file_size),
-        }
+            end: pos.saturating_add(len).min(self.file_size),
+        };
+        let len = cover(clip(HEADER_PROBE), at, buf)
+            .and_then(header_len)
+            .unwrap_or(HEADER_PROBE);
+        clip(len)
     }
 
-    fn need(&self, phase: Phase) -> ByteRange {
+    fn need(&self, phase: Phase, at: u64, buf: &[u8]) -> ByteRange {
         match phase {
-            Phase::Start => self.header_range(0),
+            Phase::Start => self.header_range(0, at, buf),
             Phase::EbmlBody(body) | Phase::Body { body, .. } => body,
             Phase::BeforeSegment(pos) | Phase::Walk(pos) | Phase::Target { at: pos, .. } => {
-                self.header_range(pos)
+                self.header_range(pos, at, buf)
             }
             Phase::Targets | Phase::Finished => ByteRange::default(),
         }
@@ -300,10 +309,14 @@ impl Reader {
             }
             Phase::Walk(pos) => {
                 let h = header(pos, bytes)?;
+                // A known Cluster size is checked too: a cut can show in its header.
+                let end = match h.size {
+                    None if h.id == CLUSTER => self.segment.end,
+                    _ => self.end(&h, self.segment.end)?,
+                };
                 if h.id == CLUSTER {
                     return Ok(Phase::Targets);
                 }
-                let end = self.end(&h, self.segment.end)?;
                 if self.wanted(h.id, pos) {
                     body(&h, end, true)
                 } else {
@@ -333,7 +346,11 @@ impl Reader {
                         self.targets.make_contiguous().sort_by_key(|&(_, at)| at);
                     }
                     TRACKS => self.tracks = Some(tracks(bytes, body.start)?),
-                    TAGS => self.frames = Some(tags(bytes, body.start)?),
+                    TAGS => {
+                        for (uid, count) in tags(bytes, body.start)? {
+                            self.frames.entry(uid).or_insert(count);
+                        }
+                    }
                     _ => self.cues = Some(cues(bytes, body.start, self.segment.start)?),
                 }
                 Ok(if walking {
@@ -403,9 +420,8 @@ impl Reader {
     fn wanted(&self, id: u32, at: u64) -> bool {
         !self.read.contains(&at)
             && match id {
-                SEEK_HEAD => true,
+                SEEK_HEAD | TAGS => true,
                 TRACKS => self.tracks.is_none(),
-                TAGS => self.frames.is_none(),
                 CUES => self.cues.is_none(),
                 _ => false,
             }
@@ -437,7 +453,7 @@ impl Reader {
             .ok_or_else(|| corrupt(self.segment.start, "no Tracks element"))?;
         Ok(Mkv {
             tracks,
-            frames: self.frames.take().unwrap_or_default(),
+            frames: std::mem::take(&mut self.frames),
             cues: self.cues.take(),
         })
     }
@@ -486,6 +502,14 @@ fn cover(need: ByteRange, at: u64, buf: &[u8]) -> Option<&[u8]> {
     let start = usize::try_from(need.start.checked_sub(at)?).ok()?;
     let end = start.checked_add(usize::try_from(need.len()).ok()?)?;
     buf.get(start..end)
+}
+
+/// The length of the element header that starts `b`, from its ID's and its size's first
+/// bytes; `None` when they are missing or invalid.
+fn header_len(b: &[u8]) -> Option<u64> {
+    let id_len = b.first()?.leading_zeros() + 1;
+    let size_first = *b.get(usize::try_from(id_len).ok()?)?;
+    (id_len <= 4 && size_first != 0).then(|| u64::from(id_len + size_first.leading_zeros() + 1))
 }
 
 /// Element ID, header length and size (`None`: unknown) at the start of `b`.

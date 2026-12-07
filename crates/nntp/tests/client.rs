@@ -270,14 +270,28 @@ async fn check_slots_are_as_wide_as_the_first_level_and_follow_a_replace() {
     tokio::pin!(third);
     assert!(waits(&mut third).await, "a third slot on two connections");
 
+    // Slots held across a provider change count against the new width.
     client.replace([provider_with(port, 0, None, &downloads, 4)]);
     let third = tokio::time::timeout(Duration::from_secs(1), third)
         .await
         .expect("a wider level admits the waiter while both slots are held");
+    let fourth = tokio::time::timeout(Duration::from_secs(1), client.check_slot())
+        .await
+        .expect("the fourth of four");
+    let fifth = client.check_slot();
+    tokio::pin!(fifth);
+    assert!(waits(&mut fifth).await, "a fifth slot on four connections");
 
     client.replace([provider_with(port, 0, None, &downloads, 1)]);
     drop((first, second, third));
-    let only = client.check_slot().await;
+    assert!(
+        waits(&mut fifth).await,
+        "the one connection is still held by the fourth"
+    );
+    drop(fourth);
+    let only = tokio::time::timeout(Duration::from_secs(1), fifth)
+        .await
+        .expect("the last old slot freed makes room for one");
     let next = client.check_slot();
     tokio::pin!(next);
     assert!(waits(&mut next).await, "a second slot on one connection");
@@ -303,20 +317,18 @@ async fn check_slots_follow_a_retire() {
     let third = tokio::time::timeout(Duration::from_secs(1), third)
         .await
         .expect("a wider retired-to level admits the waiter");
-    // The new level counts only its own slots: the two held on the old one are the
-    // overshoot `resize_checks` notes, so three more fit beside `third`, and no more.
-    let mut more = Vec::new();
-    for _ in 0..3 {
-        more.push(
-            tokio::time::timeout(Duration::from_secs(1), client.check_slot())
-                .await
-                .expect("the new level's slots"),
-        );
-    }
+    // The two held before the change still count: one more fits, and no more.
+    let fourth = tokio::time::timeout(Duration::from_secs(1), client.check_slot())
+        .await
+        .expect("the fourth of four");
     let next = client.check_slot();
     tokio::pin!(next);
-    assert!(waits(&mut next).await, "a fifth slot on the new four");
-    drop((first, second, third, more));
+    assert!(waits(&mut next).await, "a fifth slot on four connections");
+    drop(first);
+    let _fifth = tokio::time::timeout(Duration::from_secs(1), next)
+        .await
+        .expect("a freed old slot goes to the waiter");
+    drop((second, third, fourth));
 }
 
 #[tokio::test]

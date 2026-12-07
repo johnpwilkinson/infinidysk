@@ -10,8 +10,8 @@
 
 use std::sync::Arc;
 
-use infinidysk_core::mkv::{self, Mkv, Reader, Step, TrackKind};
-use infinidysk_core::track_filter::{Mode, Outcome, Patch, SUBTITLE_THRESHOLD};
+use infinidysk_core::mkv::{self, Mkv, Reader, Step};
+use infinidysk_core::track_filter::{Mode, NoPatch, Outcome, Patch, work_out as patch_of};
 use infinidysk_core::{ByteRange, media};
 
 use super::articles::join_all;
@@ -25,36 +25,52 @@ pub(super) async fn work_out(
 ) -> Vec<Option<Outcome>> {
     join_all(outputs.iter().map(|o| {
         let job = Arc::clone(job);
-        let video = o.path.last().and_then(|n| media::kind(n)) == Some(media::Kind::Video);
+        let video = o.path.last().is_some_and(|n| media::is_video(n));
         let file = video.then(|| Volume::of(o.path.join("/"), &o.meta));
         async move { Some(outcome(&job, &file?, mode).await) }
     }))
     .await
 }
 
-/// The outcome of one video file, logged. In [`Mode::Hide`] the hiding patch is tried
-/// first and the trim is the fallback; the file is read once either way.
+/// The outcome of one video file, logged once at debug. The file is read once.
 async fn outcome(job: &Job, file: &Volume, mode: Mode) -> Outcome {
     let name = &file.name;
-    let read = match read(job, file).await {
-        Ok(read) => read,
-        Err(error) => {
-            let reason = format!("the file could not be read: {error}");
-            no_patch(name, &reason);
-            return Outcome::NoPatch { reason };
-        }
+    let outcome = match read(job, file).await {
+        Ok(read) => Outcome::from(patch(name, read, mode)),
+        Err(error) => Outcome::NoPatch {
+            reason: format!("the file could not be read: {error}"),
+        },
     };
-    // The hiding patch is wanted only above the threshold; at or below it, it is refused
-    // for its few subtitle tracks and the trim follows anyway.
+    match &outcome {
+        Outcome::Patch(patch) => tracing::debug!(
+            target: "infinidysk_queue::import",
+            file = %name,
+            mode = ?patch.mode,
+            edits = patch.edits.len(),
+            hidden = patch.hidden.len(),
+            blocks = patch.blocks.len(),
+            "track filter: patch worked out"
+        ),
+        Outcome::NoPatch { reason } => tracing::debug!(
+            target: "infinidysk_queue::import",
+            file = %name,
+            reason = %reason,
+            "track filter: no patch"
+        ),
+    }
+    outcome
+}
+
+/// The patch of a file read whole. In [`Mode::Hide`] the hiding patch is tried first and
+/// the trim is the fallback; a file core refuses to hide for its few subtitle tracks falls
+/// back quietly, any other refusal (more subtitle tracks than the threshold) warns once.
+fn patch(name: &str, read: Result<Mkv, mkv::Error>, mode: Mode) -> Result<Patch, NoPatch> {
     if mode == Mode::Hide
         && let Ok(mkv) = &read
-        && subtitles(mkv) > SUBTITLE_THRESHOLD
     {
-        match infinidysk_core::track_filter::work_out(Ok(mkv.clone()), Mode::Hide) {
-            Ok(patch) => {
-                patched(name, &patch);
-                return Outcome::Patch(patch);
-            }
+        match patch_of(Ok(mkv.clone()), Mode::Hide) {
+            Ok(patch) => return Ok(patch),
+            Err(NoPatch::FewSubtitles { .. }) => {}
             Err(no) => tracing::warn!(
                 target: "infinidysk_queue::import",
                 file = %name,
@@ -63,41 +79,7 @@ async fn outcome(job: &Job, file: &Volume, mode: Mode) -> Outcome {
             ),
         }
     }
-    let result = infinidysk_core::track_filter::work_out(read, Mode::Trim);
-    match &result {
-        Ok(patch) => patched(name, patch),
-        Err(no) => no_patch(name, &no.to_string()),
-    }
-    result.into()
-}
-
-/// How many subtitle tracks `mkv` has.
-fn subtitles(mkv: &Mkv) -> usize {
-    mkv.tracks
-        .iter()
-        .filter(|t| t.kind == TrackKind::Subtitle)
-        .count()
-}
-
-fn patched(name: &str, patch: &Patch) {
-    tracing::debug!(
-        target: "infinidysk_queue::import",
-        file = %name,
-        mode = ?patch.mode,
-        edits = patch.edits.len(),
-        hidden = patch.hidden.len(),
-        blocks = patch.blocks.len(),
-        "track filter: patch worked out"
-    );
-}
-
-fn no_patch(name: &str, reason: &str) {
-    tracing::debug!(
-        target: "infinidysk_queue::import",
-        file = %name,
-        reason = %reason,
-        "track filter: no patch"
-    );
+    patch_of(read, Mode::Trim)
 }
 
 /// What the Matroska reader makes of `file`. The outer error is a read that failed, which

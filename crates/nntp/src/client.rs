@@ -69,20 +69,54 @@ pub struct Client {
     /// still hold their slots, which the current budget does not count.
     retired: Mutex<Vec<Weak<Downloads>>>,
     /// Import article checks' slots; see [`Client::check_slot`].
-    checks: Mutex<Checks>,
+    checks: Arc<Checks>,
 }
 
-/// The check slots and the width they were sized at.
+/// The check slots: one semaphore whose permits follow the width, so slots held across a
+/// change still count against it.
 struct Checks {
-    width: usize,
+    size: Mutex<Size>,
     slots: Arc<tokio::sync::Semaphore>,
+}
+
+#[derive(Default)]
+struct Size {
+    width: usize,
+    /// Permits a narrower width took back while they were held; each is forgotten when
+    /// its slot drops, in place of being freed.
+    owed: usize,
 }
 
 /// One of the import article checks' slots; see [`Client::check_slot`]. Dropping it
 /// frees the slot.
 #[must_use = "the slot is freed when dropped"]
 pub struct CheckSlot {
-    _permit: tokio::sync::OwnedSemaphorePermit,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    checks: Arc<Checks>,
+}
+
+impl Drop for CheckSlot {
+    #[allow(
+        clippy::significant_drop_tightening,
+        reason = "the permit is freed under the lock on purpose"
+    )]
+    fn drop(&mut self) {
+        let Some(permit) = self.permit.take() else {
+            return;
+        };
+        // Under the lock, so a resize never sees a permit between owed and freed.
+        let mut size = self
+            .checks
+            .size
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if size.owed > 0 {
+            size.owed -= 1;
+            permit.forget();
+        } else {
+            drop(permit);
+        }
+    }
 }
 
 /// Exclusive use of the providers for a diagnostic: background requests wait at
@@ -149,8 +183,8 @@ impl Client {
             preempt: Arc::default(),
             admitted: Arc::default(),
             retired: Mutex::default(),
-            checks: Mutex::new(Checks {
-                width: 0,
+            checks: Arc::new(Checks {
+                size: Mutex::default(),
                 slots: Arc::new(tokio::sync::Semaphore::new(0)),
             }),
         };
@@ -223,21 +257,23 @@ impl Client {
     }
 
     /// Sizes the check slots at the current providers' first level, read under the slots'
-    /// lock so the last of concurrent swaps sets the width. A new width gets a new
-    /// semaphore, and the old one closes, so its waiters queue again on the new one.
-    // ponytail: on any width change the new semaphore does not count the slots still held
-    // on the old one, so the width overshoots by those until they finish (one STAT each),
-    // as the download budget does on a swap; carry the held count over if that ever matters.
+    /// lock so the last of concurrent swaps sets the width. A wider level adds permits, first
+    /// paying back any still owed; a narrower one forgets free permits and owes the rest,
+    /// so slots held across the change keep counting and waiters keep their places.
     fn resize_checks(&self) {
-        let mut checks = self.checks.lock().unwrap_or_else(PoisonError::into_inner);
+        let checks = &self.checks;
+        let mut size = checks.size.lock().unwrap_or_else(PoisonError::into_inner);
         let width = max_connections(&self.snapshot()).max(1);
-        if checks.width != width {
-            checks.slots.close();
-            *checks = Checks {
-                width,
-                slots: Arc::new(tokio::sync::Semaphore::new(width)),
-            };
+        if width > size.width {
+            let more = width - size.width;
+            let paid = more.min(size.owed);
+            size.owed -= paid;
+            checks.slots.add_permits(more - paid);
+        } else {
+            let fewer = size.width - width;
+            size.owed += fewer - checks.slots.forget_permits(fewer);
         }
+        size.width = width;
     }
 
     /// Sets the [`BodySink`]; only the first call takes effect.
@@ -444,6 +480,7 @@ impl Client {
     #[must_use]
     pub fn check_width(&self) -> usize {
         self.checks
+            .size
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .width
@@ -454,18 +491,13 @@ impl Client {
     /// last [`replace`](Self::replace). Slots go to waiters in the order they asked, so
     /// one check refilling its own requests does not starve another's.
     pub async fn check_slot(&self) -> CheckSlot {
-        loop {
-            let slots = Arc::clone(
-                &self
-                    .checks
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .slots,
-            );
-            // Closed only by a resize; the loop then waits on the new semaphore.
-            if let Ok(permit) = slots.acquire_owned().await {
-                return CheckSlot { _permit: permit };
-            }
+        let permit = Arc::clone(&self.checks.slots)
+            .acquire_owned()
+            .await
+            .expect("the check slots' semaphore is never closed");
+        CheckSlot {
+            permit: Some(permit),
+            checks: Arc::clone(&self.checks),
         }
     }
 

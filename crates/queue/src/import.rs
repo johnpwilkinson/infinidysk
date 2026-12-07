@@ -15,6 +15,7 @@ use infinidysk_archive::crypt::{Derived, Kdf};
 use infinidysk_archive::{Format, rar};
 use infinidysk_core::crypt::Crypt;
 use infinidysk_core::trace::{self, Causes, Probe, Trace};
+use infinidysk_core::track_filter::Outcome;
 use infinidysk_core::{
     BlobId, FileMeta, FilePart, MultipartFile, NzbFile, Par2Proof, media, repair::Omitted,
 };
@@ -33,6 +34,7 @@ mod layout;
 mod outputs;
 mod par2;
 mod progress;
+mod track_filter;
 mod volume;
 
 use archive::{expand, rar_set, sevenzip_set};
@@ -143,6 +145,9 @@ pub enum Imported {
         outputs: Vec<Output>,
         /// First health checks by output index.
         checks: Vec<Option<FirstCheck>>,
+        /// What the track filter worked out for each video, by output index; empty when
+        /// the `track-filter` experiment is off.
+        track_filters: Vec<Option<Outcome>>,
     },
     /// The job holds this NZB file in place of a release, as posted (plain, gzip or bzip2).
     Nzb(Vec<u8>),
@@ -929,7 +934,8 @@ async fn plan(
 /// missing media data, broken archives and media of the wrong kind fail the import.
 /// Obfuscated names are replaced using `release`. Encrypted archives open with
 /// `password`. Every provider request is counted in `progress`. At a 100 % sample,
-/// `verifier` runs each output's first health check, returned by output index.
+/// `verifier` runs each output's first health check, returned by output index. With
+/// `track_filter`, each video's subtitle tracks are worked out last, by output index too.
 /// A job holding only an NZB file returns that file instead, as SABnzbd queues it.
 #[allow(
     clippy::too_many_arguments,
@@ -946,6 +952,7 @@ pub async fn import(
     verifier: Option<&dyn Verifier>,
     source: Option<(BlobId, i64)>,
     repair: bool,
+    track_filter: bool,
 ) -> Result<Imported, Error> {
     let started = Instant::now();
     let job = &job(client, rules, password, progress, None, source, repair);
@@ -1015,9 +1022,15 @@ pub async fn import(
         decode_ms = wait_ms(waits.decode),
         "import steps"
     );
+    let track_filters = if track_filter {
+        track_filter::work_out(job, &outputs).await
+    } else {
+        Vec::new()
+    };
     Ok(Imported::Files {
         outputs,
         checks: first_checks,
+        track_filters,
     })
 }
 

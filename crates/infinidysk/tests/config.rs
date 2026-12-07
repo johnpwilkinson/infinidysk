@@ -992,6 +992,27 @@ fn idle_memory_trim_is_opt_in_and_survives_a_settings_round_trip() {
 }
 
 #[test]
+fn track_filter_is_listed_off_by_default_and_survives_a_settings_round_trip() {
+    let experiment = infinidysk::config::EXPERIMENTS
+        .iter()
+        .find(|e| e.name == "track-filter")
+        .expect("listed");
+    assert_ne!(experiment.title, "");
+    assert_ne!(experiment.description, "");
+    assert_eq!(
+        Settings::default().experiments,
+        Vec::<String>::new(),
+        "fresh settings switch no experiment on"
+    );
+    let settings: Settings =
+        serde_json::from_str(r#"{"experiments":["track-filter"]}"#).expect("opt in");
+    assert_eq!(settings.experiments, ["track-filter"]);
+    let saved = serde_json::to_vec(&settings).expect("save");
+    let reloaded: Settings = serde_json::from_slice(&saved).expect("reload");
+    assert_eq!(reloaded.experiments, ["track-filter"]);
+}
+
+#[test]
 fn retired_experiments_are_dropped_on_load() {
     let settings: Settings =
         serde_json::from_str(r#"{"experiments": ["retired", "win-floor", "win-floor"]}"#)

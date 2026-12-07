@@ -1113,6 +1113,9 @@ fn start_worker(
     if infinidysk_core::experiment("par2-repair") {
         queue.enable_par2();
     }
+    if infinidysk_core::experiment(config::TRACK_FILTER) {
+        queue.enable_track_filter();
+    }
     let queue = Arc::clone(queue);
     tokio::spawn(async move { queue.run().await })
 }

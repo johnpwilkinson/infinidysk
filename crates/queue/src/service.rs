@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
-use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, JobId, blob, media, name::fold};
+use infinidysk_core::{
+    BlobId, FileMeta, ItemId, ItemKind, JobId, blob, media, name::fold, track_filter,
+};
 use infinidysk_db::{
     Change, Db, FirstCheck, Handoff, HistoryEntry, Item, JobStatus, QueueEntry, now_ms,
 };
@@ -149,6 +151,7 @@ pub struct Queue {
     handoff: OnceLock<Arc<dyn HandoffWriter>>,
     verifier: OnceLock<Arc<dyn Verifier>>,
     par2: AtomicBool,
+    track_filter: AtomicBool,
     /// An inspection is running; one at a time.
     inspecting: AtomicBool,
 }
@@ -233,6 +236,8 @@ enum Outcome {
         outputs: Vec<Output>,
         /// First health checks by output index.
         checks: Vec<Option<FirstCheck>>,
+        /// Track-filter outcomes by output index.
+        track_filters: Vec<Option<track_filter::Outcome>>,
         /// Posting time, Unix seconds.
         released: Option<i64>,
         /// The NZB found in the job's content that the files came from.
@@ -315,6 +320,7 @@ impl Queue {
             handoff: OnceLock::new(),
             verifier: OnceLock::new(),
             par2: AtomicBool::new(false),
+            track_filter: AtomicBool::new(false),
             inspecting: AtomicBool::new(false),
         }
     }
@@ -336,6 +342,12 @@ impl Queue {
     /// Enable parked imports while their original articles are reconstructed.
     pub fn enable_par2(&self) {
         self.par2.store(true, Ordering::Release);
+    }
+
+    /// Work out, at import, which subtitle tracks of each video file to hide, and store it
+    /// with the file (the `track-filter` experiment).
+    pub fn enable_track_filter(&self) {
+        self.track_filter.store(true, Ordering::Release);
     }
 
     /// Counts an import at a 100 % sample as each file's first health check, run by
@@ -763,11 +775,20 @@ impl Queue {
             Outcome::Done {
                 outputs,
                 checks,
+                track_filters,
                 released,
                 inner,
             } => {
-                self.publish(job, started, &outputs, &checks, released, inner)
-                    .await
+                self.publish(
+                    job,
+                    started,
+                    &outputs,
+                    &checks,
+                    &track_filters,
+                    released,
+                    inner,
+                )
+                .await
             }
             Outcome::Removed => {
                 tracing::info!(job = %job.id, "job removed while importing; import cancelled");
@@ -817,12 +838,17 @@ impl Queue {
 
     /// Writes a successful import's folder, files and history; the caller holds `serial`,
     /// so the folder found free stays free until the write. `inner` replaces the job's NZB.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one caller; each is a separate part of the attempt's result"
+    )]
     async fn publish(
         &self,
         job: &QueueEntry,
         started: Instant,
         outputs: &[Output],
         checks: &[Option<FirstCheck>],
+        track_filters: &[Option<track_filter::Outcome>],
         released: Option<i64>,
         inner: Option<Inner>,
     ) -> Result<(), Error> {
@@ -874,6 +900,26 @@ impl Queue {
         };
         history.storage = written.as_ref().map(|w| w.storage.clone());
         let handoffs = written.as_ref().map_or(&[][..], |w| w.files.as_slice());
+        let mut links = Vec::new();
+        for &(item, i) in &files {
+            let Some(Some(outcome)) = track_filters.get(i) else {
+                continue;
+            };
+            match blob::encode_track_filter(outcome) {
+                Ok(bytes) => {
+                    let id = BlobId::new();
+                    blobs.push((id, bytes));
+                    links.push((item, id));
+                }
+                // The import never fails for the track filter; the file gets no outcome.
+                Err(error) => tracing::debug!(
+                    target: "infinidysk_queue::import",
+                    file = %outputs[i].path.join("/"),
+                    reason = %error,
+                    "track filter: could not encode the outcome; nothing stored"
+                ),
+            }
+        }
         let blobs: Vec<(BlobId, &[u8])> = blobs.iter().map(|(id, b)| (*id, b.as_slice())).collect();
         let checks: Vec<(ItemId, FirstCheck)> = files
             .iter()
@@ -881,7 +927,7 @@ impl Queue {
             .collect();
         let finished = self
             .db
-            .finish_job(&history, &items, &blobs, &checks, &[], handoffs)
+            .finish_job(&history, &items, &blobs, &checks, &links, handoffs)
             .await;
         if !matches!(finished, Ok(true))
             && let (Some(writer), Some(written)) = (self.handoff.get(), &written)
@@ -979,10 +1025,15 @@ impl Queue {
                         .filter(|_| inner.is_none())
                         .map(|source| (source.nzb(), source.generation())),
                     source.is_some(),
+                    self.track_filter.load(Ordering::Acquire),
                 ) => imported,
             };
             let raw = match imported {
-                Ok(Imported::Files { outputs, checks }) => {
+                Ok(Imported::Files {
+                    outputs,
+                    checks,
+                    track_filters,
+                }) => {
                     if let Some(source) = &source
                         && self.db.repair_source(repair_owner).await?.as_ref() != Some(source)
                     {
@@ -993,6 +1044,7 @@ impl Queue {
                     return Ok(Outcome::Done {
                         outputs,
                         checks,
+                        track_filters,
                         released: parsed.files.iter().filter_map(|f| f.date).min(),
                         inner,
                     });

@@ -12,8 +12,9 @@ pub struct Experiment {
 }
 
 pub(crate) const IDLE_MEMORY_TRIM: &str = "idle-memory-trim";
+pub(crate) const TRACK_FILTER: &str = "track-filter";
 
-pub const EXPERIMENTS: [Experiment; 4] = [
+pub const EXPERIMENTS: [Experiment; 5] = [
     Experiment {
         name: IDLE_MEMORY_TRIM,
         title: "Release unused memory when idle",
@@ -33,6 +34,11 @@ pub const EXPERIMENTS: [Experiment; 4] = [
         name: "weight-large",
         title: "Large articles use a whole connection",
         description: "Articles of 2.1 MB or more count as a full connection's pipeline, so a deep pipeline cannot stack them on one connection. Matters most with a high pipeline depth.",
+    },
+    Experiment {
+        name: TRACK_FILTER,
+        title: "Hide surplus subtitle tracks",
+        description: "Matroska files with more than 8 subtitle tracks are served with only their English subtitle tracks: the first one and any forced ones. The others are hidden without moving a byte, so players that stall on many subtitle tracks can direct-play the file. Each file's change is worked out when it is imported.",
     },
 ];
 

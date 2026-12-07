@@ -1366,6 +1366,14 @@ async fn serves_every_api_on_one_port_and_applies_settings_live() {
             .iter()
             .any(|entry| entry["name"] == "idle-memory-trim")
     );
+    assert!(
+        view["experiments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["name"] == "track-filter"
+                && entry["title"] == "Hide surplus subtitle tracks")
+    );
     let mut settings = view["settings"].take();
     assert_eq!(settings["webdav"]["password"], "********");
     settings["webdav"]["user"] = "dav".into();

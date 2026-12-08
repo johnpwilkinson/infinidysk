@@ -1160,6 +1160,80 @@ async fn postgres_storage_round_trips() {
     sqlx::query(drop).execute(&admin).await.expect("drop");
 }
 
+/// One finished job stores a file's track filter and its SRT together.
+#[tokio::test]
+async fn one_finish_stores_a_files_track_filter_and_srt() {
+    let path = temp_sqlite();
+    let db = Db::connect(&format!("sqlite:{}", path.display()))
+        .await
+        .expect("connect");
+    let content = db
+        .item(ItemId::CONTENT)
+        .await
+        .expect("query")
+        .expect("seeded");
+    let job = QueueEntry {
+        id: JobId::new(),
+        created_at: 1,
+        file_name: "both.nzb".into(),
+        job_name: "both".into(),
+        category: "tv".into(),
+        priority: 0,
+        post_processing: 3,
+        nzb_blob: BlobId::new(),
+        nzb_size: 3,
+        total_bytes: 1,
+        paused: false,
+        retry_at: None,
+        attempts: 0,
+        stuck_count: 0,
+        last_error: None,
+        content_hash: None,
+    };
+    db.enqueue(&job, b"nzb").await.expect("enqueue");
+    let dir = Item::child(&content, "both", ItemKind::Directory).expect("valid");
+    let clip = Item::child(&dir, "Clip.mkv", ItemKind::NzbFile).expect("valid");
+    let filter = BlobId::new();
+    let srt = Subtitle {
+        blob: BlobId::new(),
+        size: 4,
+    };
+    let history = HistoryEntry {
+        id: job.id,
+        created_at: 2,
+        file_name: job.file_name.clone(),
+        job_name: job.job_name.clone(),
+        category: job.category.clone(),
+        status: JobStatus::Completed,
+        total_bytes: job.total_bytes,
+        download_seconds: 1,
+        fail_message: None,
+        download_dir: Some(dir.id),
+        nzb_blob: Some(job.nzb_blob),
+        storage: None,
+    };
+    assert!(
+        db.finish_job_with_subtitles(
+            &history,
+            &[dir.clone(), clip.clone()],
+            &[(filter, b"filter"), (srt.blob, b"srt!")],
+            &[],
+            &[(clip.id, filter)],
+            &[(clip.id, srt)],
+            &[],
+        )
+        .await
+        .expect("finish")
+    );
+    assert_eq!(
+        db.track_filter(clip.id).await.expect("query").as_deref(),
+        Some(&b"filter"[..])
+    );
+    assert_eq!(db.subtitle(clip.id).await.expect("query"), Some(srt));
+    db.close().await;
+    remove_set(&path);
+}
+
 fn temp_sqlite() -> std::path::PathBuf {
     std::env::temp_dir().join(format!("infinidysk-db-{}.sqlite", ItemId::new()))
 }

@@ -21,6 +21,7 @@ const SEEK_HEAD: u32 = 0x114D_9B74;
 const SEEK: u32 = 0x4DBB;
 const SEEK_ID: u32 = 0x53AB;
 const SEEK_POSITION: u32 = 0x53AC;
+const CRC_32: u32 = 0xBF;
 const TRACKS: u32 = 0x1654_AE6B;
 pub(crate) const TRACK_ENTRY: u32 = 0xAE;
 const TRACK_NUMBER: u32 = 0xD7;
@@ -41,12 +42,17 @@ const TAG_STRING: u32 = 0x4487;
 pub(crate) const CUES: u32 = 0x1C53_BB6B;
 const CUE_POINT: u32 = 0xBB;
 const CUE_TIME: u32 = 0xB3;
-const CUE_TRACK_POSITIONS: u32 = 0xB7;
+pub(crate) const CUE_TRACK_POSITIONS: u32 = 0xB7;
 const CUE_TRACK: u32 = 0xF7;
 const CUE_CLUSTER_POSITION: u32 = 0xF1;
-const CUE_RELATIVE_POSITION: u32 = 0xF0;
+pub(crate) const CUE_RELATIVE_POSITION: u32 = 0xF0;
+pub(crate) const CUE_DURATION: u32 = 0xB2;
+pub(crate) const CUE_BLOCK_NUMBER: u32 = 0x5378;
 pub(crate) const CLUSTER: u32 = 0x1F43_B675;
 const INFO: u32 = 0x1549_A966;
+const TIMESTAMP_SCALE: u32 = 0x2A_D7B1;
+/// Matroska's default `TimestampScale`: 1 ms in ns.
+pub const DEFAULT_TIMESTAMP_SCALE: u64 = 1_000_000;
 
 const EBML_ID: [u8; 4] = EBML.to_be_bytes();
 /// Room for any element ID and the first byte of its size, which give the header's length.
@@ -68,6 +74,22 @@ pub struct Mkv {
     /// Absolute range of the `Info` body, when an `Info` element comes before the first
     /// Cluster. Its body is not read.
     pub info: Option<ByteRange>,
+    /// Every `Seek` of every `SeekHead` read, in read order.
+    pub seeks: Vec<Seek>,
+}
+
+/// One `Seek` entry of a `SeekHead`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Seek {
+    /// `SeekID`: the ID of the element it points at.
+    pub id: u32,
+    /// Absolute offset the `SeekPosition` names.
+    pub target: u64,
+    /// Absolute range of the whole `Seek` element, header included.
+    pub element: ByteRange,
+    /// Absolute range of the whole `CRC-32` element of the `SeekHead` that holds this
+    /// `Seek`, when it has one: changing the `Seek` makes that CRC wrong.
+    pub crc: Option<ByteRange>,
 }
 
 impl Mkv {
@@ -188,6 +210,8 @@ pub struct Reader {
     frames: BTreeMap<u64, u64>,
     cues: Option<Cues>,
     info: Option<ByteRange>,
+    /// Every `Seek` read, in read order.
+    seeks: Vec<Seek>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -243,6 +267,7 @@ impl Reader {
             frames: BTreeMap::new(),
             cues: None,
             info: None,
+            seeks: Vec::new(),
         }
     }
 
@@ -365,7 +390,9 @@ impl Reader {
                     SEEK_HEAD => {
                         let found = seek_head(bytes, body.start, self.segment.start)?;
                         // Visited in file order; `wanted` drops the IDs not read.
-                        self.targets.extend(found);
+                        self.targets
+                            .extend(found.iter().map(|seek| (seek.id, seek.target)));
+                        self.seeks.extend(found);
                         self.targets.make_contiguous().sort_by_key(|&(_, at)| at);
                     }
                     TRACKS => self.tracks = Some(tracks(bytes, body.start)?),
@@ -488,6 +515,7 @@ impl Reader {
             frames: std::mem::take(&mut self.frames),
             cues: self.cues.take(),
             info: self.info.take(),
+            seeks: std::mem::take(&mut self.seeks),
         })
     }
 }
@@ -696,11 +724,15 @@ fn doc_type(body: &[u8], base: u64) -> Result<(), Error> {
     }
 }
 
-/// `SeekHead` entries as (element ID, absolute offset).
-fn seek_head(body: &[u8], base: u64, segment: u64) -> Result<Vec<(u32, u64)>, Error> {
+/// `SeekHead` entries, in order.
+fn seek_head(body: &[u8], base: u64, segment: u64) -> Result<Vec<Seek>, Error> {
     let mut found = Vec::new();
+    let mut crc = None;
     for seek in children(body, base) {
         let seek = seek?;
+        if seek.id == CRC_32 {
+            crc = Some(seek.range());
+        }
         if seek.id != SEEK {
             continue;
         }
@@ -721,12 +753,36 @@ fn seek_head(body: &[u8], base: u64, segment: u64) -> Result<Vec<(u32, u64)>, Er
         let (Some(id), Some(position)) = (id, position) else {
             return Err(corrupt(seek.at, "Seek without SeekID or SeekPosition"));
         };
-        let at = segment
+        let target = segment
             .checked_add(position)
             .ok_or_else(|| corrupt(seek.at, "SeekPosition overflows"))?;
-        found.push((id, at));
+        found.push(Seek {
+            id,
+            target,
+            element: seek.range(),
+            crc: None,
+        });
+    }
+    for seek in &mut found {
+        seek.crc = crc;
     }
     Ok(found)
+}
+
+/// The `TimestampScale` in ns from an `Info` body that starts at absolute offset `at`
+/// ([`Mkv::info`] says where; the reader does not read it). An absent or empty element is
+/// [`DEFAULT_TIMESTAMP_SCALE`], as Matroska says; 0 is corrupt.
+pub fn timestamp_scale(info_body: &[u8], at: u64) -> Result<u64, Error> {
+    for child in children(info_body, at) {
+        let child = child?;
+        if child.id == TIMESTAMP_SCALE {
+            return match child.uint_or(DEFAULT_TIMESTAMP_SCALE)? {
+                0 => Err(corrupt(child.at, "TimestampScale 0")),
+                scale => Ok(scale),
+            };
+        }
+    }
+    Ok(DEFAULT_TIMESTAMP_SCALE)
 }
 
 fn tracks(body: &[u8], base: u64) -> Result<Vec<Track>, Error> {

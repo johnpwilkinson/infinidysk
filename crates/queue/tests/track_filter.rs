@@ -14,11 +14,14 @@ use std::time::Duration;
 
 use infinidysk_core::blob::{self, Blob, Kind};
 use infinidysk_core::mkv::{Mkv, Reader, Step};
-use infinidysk_core::track_filter::{Mode, NoPatch, Outcome, work_out};
+use infinidysk_core::track_filter::{
+    CuesVariant, Keep, Mode, NoPatch, Outcome, work_out, work_out_cues,
+};
 use infinidysk_core::{ItemId, media};
 use infinidysk_db::{Db, Item, JobStatus};
 use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
 use infinidysk_queue::{Queue, Submission};
+use infinidysk_testkit::mkv::DEFAULT_TIMESTAMP_SCALE;
 use infinidysk_testkit::{Article, LoopbackServer, MkvSpec, post};
 
 /// Small articles, so the head, the Cues and the Tags of a generated file lie in different
@@ -194,6 +197,25 @@ async fn import(
     if hide {
         queue.enable_track_filter_hiding();
     }
+    run(queue, job, xml).await
+}
+
+/// Imports `xml` as job `job` with the track filter on, its trim serving `cues`.
+async fn import_cues(
+    server: &LoopbackServer,
+    path: &Path,
+    job: &str,
+    xml: &[u8],
+    cues: CuesVariant,
+) -> Queue {
+    let queue = queue_at(server, path).await;
+    queue.enable_track_filter();
+    queue.update_rules(|rules| rules.cues = cues);
+    run(queue, job, xml).await
+}
+
+/// Imports `xml` as job `job` and checks it completed.
+async fn run(queue: Queue, job: &str, xml: &[u8]) -> Queue {
     let file_name = format!("{job}.nzb");
     let submission = Submission {
         file_name: &file_name,
@@ -584,6 +606,281 @@ async fn with_the_flag_off_nothing_is_worked_out_or_logged_whatever_hiding_says(
         assert_eq!(stored(db, &video).await, None, "{job}");
         assert_eq!(outcome_blobs(db).await, 0, "{job}");
         assert_eq!(filter_lines(&video.name), Vec::<String>::new(), "{job}");
+        remove_set(&path);
+    }
+}
+
+/// The track-filter WARN line of a Cues variant that cannot apply.
+const VARIANT_WARNING: &str = "track filter: the Cues variant cannot apply; the trim is served";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cues_variant_is_stored_as_a_trim_patch_and_logged() {
+    logs();
+    let mkv = MkvSpec {
+        clusters: 20,
+        ..MkvSpec::many_subtitles(10, 1025)
+    }
+    .generate();
+    let clip = posted("c", "Clip.mkv", mkv.data.clone());
+    let server = LoopbackServer::start(clip.articles.clone()).await.unwrap();
+    let every = CuesVariant {
+        keep: Keep::Every { every_ms: 10_000 },
+        lean: true,
+    };
+    let path = temp_db();
+    let job = "tf-cues-every";
+    let queue = import_cues(&server, &path, job, &nzb(&[&clip]), every).await;
+    let db = queue.db();
+
+    let read = read_whole(&mkv.data).unwrap();
+    let expected = Outcome::from(work_out_cues(
+        &read,
+        &every,
+        mkv.data.len() as u64,
+        Some(DEFAULT_TIMESTAMP_SCALE),
+    ));
+    let trim = Outcome::from(work_out(Ok(read), Mode::Trim));
+    assert!(
+        matches!(&expected, Outcome::Patch(p) if p.mode == Mode::Trim),
+        "{expected:?}"
+    );
+    assert_ne!(expected, trim);
+    let video = file(db, job, ".mkv").await;
+    assert_eq!(stored(db, &video).await, Some(expected));
+    let lines = filter_lines(&video.name);
+    assert_eq!(lines.len(), 1, "{lines:#?}");
+    assert!(lines[0].contains(" DEBUG "), "{lines:#?}");
+    assert!(lines[0].contains("mode=Trim"), "{lines:#?}");
+    assert!(lines[0].contains("cues=every(10000ms)+lean"), "{lines:#?}");
+    remove_set(&path);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_budget_over_no_time_falls_back_to_the_trim_with_one_warning() {
+    logs();
+    // One Cluster: the only video cue point left by the trim is at 0.
+    let mkv = MkvSpec {
+        clusters: 1,
+        ..MkvSpec::many_subtitles(10, 1025)
+    }
+    .generate();
+    let clip = posted("c", "Clip.mkv", mkv.data.clone());
+    let server = LoopbackServer::start(clip.articles.clone()).await.unwrap();
+    let budget = CuesVariant {
+        keep: Keep::Budget { max_ms: 15_000 },
+        lean: false,
+    };
+    let read = read_whole(&mkv.data).unwrap();
+    let no = work_out_cues(
+        &read,
+        &budget,
+        mkv.data.len() as u64,
+        Some(DEFAULT_TIMESTAMP_SCALE),
+    )
+    .unwrap_err();
+    assert_eq!(no, NoPatch::Variant("the Cues span no time"));
+    let trim = Outcome::from(work_out(Ok(read), Mode::Trim));
+    assert!(matches!(&trim, Outcome::Patch(_)), "{trim:?}");
+
+    let path = temp_db();
+    let job = "tf-cues-budget";
+    let queue = import_cues(&server, &path, job, &nzb(&[&clip]), budget).await;
+    let video = file(queue.db(), job, ".mkv").await;
+    assert_eq!(stored(queue.db(), &video).await, Some(trim));
+    let lines = filter_lines(&video.name);
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+    let warnings: Vec<&String> = lines.iter().filter(|l| l.contains(" WARN ")).collect();
+    assert_eq!(warnings.len(), 1, "{lines:#?}");
+    assert!(warnings[0].contains(VARIANT_WARNING), "{lines:#?}");
+    assert!(
+        warnings[0].contains("variant=budget(max:15000ms)"),
+        "{lines:#?}"
+    );
+    assert!(warnings[0].contains(&no.to_string()), "{lines:#?}");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains(" DEBUG ") && l.contains("cues=trim ")),
+        "{lines:#?}"
+    );
+    remove_set(&path);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_time_variant_on_a_file_whose_info_is_unreadable_falls_back_to_the_trim() {
+    logs();
+    let mut mkv = MkvSpec {
+        clusters: 20,
+        ..MkvSpec::many_subtitles(10, 1025)
+    }
+    .generate();
+    // The Info body's first byte is no element ID. The reader never reads that body.
+    let info = read_whole(&mkv.data).unwrap().info.unwrap();
+    mkv.data[usize::try_from(info.start).unwrap()] = 0x00;
+    let read = read_whole(&mkv.data).unwrap();
+    let every = CuesVariant {
+        keep: Keep::Every { every_ms: 10_000 },
+        lean: false,
+    };
+    let no = work_out_cues(&read, &every, mkv.data.len() as u64, None).unwrap_err();
+    let trim = Outcome::from(work_out(Ok(read), Mode::Trim));
+    assert!(matches!(&trim, Outcome::Patch(_)), "{trim:?}");
+
+    let clip = posted("c", "Clip.mkv", mkv.data.clone());
+    let server = LoopbackServer::start(clip.articles.clone()).await.unwrap();
+    let path = temp_db();
+    let job = "tf-cues-no-scale";
+    let queue = import_cues(&server, &path, job, &nzb(&[&clip]), every).await;
+    let video = file(queue.db(), job, ".mkv").await;
+    assert_eq!(stored(queue.db(), &video).await, Some(trim));
+    let lines = filter_lines(&video.name);
+    assert_eq!(lines.len(), 3, "{lines:#?}");
+    let warnings: Vec<&String> = lines.iter().filter(|l| l.contains(" WARN ")).collect();
+    assert_eq!(warnings.len(), 1, "{lines:#?}");
+    assert!(warnings[0].contains(VARIANT_WARNING), "{lines:#?}");
+    assert!(warnings[0].contains(&no.to_string()), "{lines:#?}");
+    assert!(
+        lines.iter().any(|l| l.contains(" DEBUG ")
+            && l.contains("the TimestampScale could not be read")
+            && l.contains("reason=")),
+        "{lines:#?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains(" DEBUG ") && l.contains("cues=trim ")),
+        "{lines:#?}"
+    );
+    remove_set(&path);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_variant_that_changes_nothing_stores_the_trim_s_outcome_quietly() {
+    logs();
+    let mkv = MkvSpec {
+        cue_subtitles: false,
+        ..MkvSpec::many_subtitles(10, 1025)
+    }
+    .generate();
+    let clip = posted("c", "Clip.mkv", mkv.data.clone());
+    let server = LoopbackServer::start(clip.articles.clone()).await.unwrap();
+    // A keyframe every 2 s: one per second keeps every point.
+    let every = CuesVariant {
+        keep: Keep::Every { every_ms: 1000 },
+        lean: false,
+    };
+    let read = read_whole(&mkv.data).unwrap();
+    assert_eq!(
+        work_out_cues(
+            &read,
+            &every,
+            mkv.data.len() as u64,
+            Some(DEFAULT_TIMESTAMP_SCALE)
+        ),
+        Err(NoPatch::CuesUnchanged)
+    );
+    let expected = Outcome::from(work_out(Ok(read), Mode::Trim));
+    assert_eq!(
+        expected,
+        Outcome::NoPatch {
+            reason: NoPatch::NoSubtitleCues.to_string()
+        }
+    );
+
+    let path = temp_db();
+    let job = "tf-cues-unchanged";
+    let queue = import_cues(&server, &path, job, &nzb(&[&clip]), every).await;
+    let video = file(queue.db(), job, ".mkv").await;
+    assert_eq!(stored(queue.db(), &video).await, Some(expected));
+    let lines = filter_lines(&video.name);
+    assert_eq!(lines.len(), 1, "{lines:#?}");
+    assert!(lines[0].contains(" DEBUG "), "{lines:#?}");
+    remove_set(&path);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_budget_is_worked_out_on_the_file_s_size() {
+    logs();
+    let mkv = MkvSpec {
+        clusters: 20,
+        ..MkvSpec::many_subtitles(10, 1025)
+    }
+    .generate();
+    let clip = posted("c", "Clip.mkv", mkv.data.clone());
+    let server = LoopbackServer::start(clip.articles.clone()).await.unwrap();
+    let budget = CuesVariant {
+        keep: Keep::Budget { max_ms: 15_000 },
+        lean: false,
+    };
+    let read = read_whole(&mkv.data).unwrap();
+    let expected = Outcome::from(work_out_cues(
+        &read,
+        &budget,
+        mkv.data.len() as u64,
+        Some(DEFAULT_TIMESTAMP_SCALE),
+    ));
+    assert!(
+        matches!(&expected, Outcome::Patch(p) if p.mode == Mode::Trim),
+        "{expected:?}"
+    );
+    assert_ne!(expected, Outcome::from(work_out(Ok(read), Mode::Trim)));
+
+    let path = temp_db();
+    let job = "tf-cues-budget-ok";
+    let queue = import_cues(&server, &path, job, &nzb(&[&clip]), budget).await;
+    let video = file(queue.db(), job, ".mkv").await;
+    assert_eq!(stored(queue.db(), &video).await, Some(expected));
+    let lines = filter_lines(&video.name);
+    assert_eq!(lines.len(), 1, "{lines:#?}");
+    assert!(lines[0].contains(" DEBUG "), "{lines:#?}");
+    assert!(lines[0].contains("cues=budget(max:15000ms)"), "{lines:#?}");
+    remove_set(&path);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_hiding_on_the_cues_variant_is_never_used() {
+    logs();
+    let every = CuesVariant {
+        keep: Keep::Every { every_ms: 4000 },
+        lean: true,
+    };
+    for (subtitles, mode, job) in [
+        (34, Mode::Hide, "tf-cues-hide"),
+        (8, Mode::Trim, "tf-cues-hide-few"),
+    ] {
+        let mkv = MkvSpec::many_subtitles(subtitles, 1025).generate();
+        let clip = posted("c", "Clip.mkv", mkv.data.clone());
+        let server = LoopbackServer::start(clip.articles.clone()).await.unwrap();
+        let read = read_whole(&mkv.data).unwrap();
+        let expected = Outcome::from(work_out(Ok(read.clone()), mode));
+        assert!(
+            matches!(&expected, Outcome::Patch(p) if p.mode == mode),
+            "{expected:?}"
+        );
+        // The variant would have served other Cues.
+        let variant = work_out_cues(
+            &read,
+            &every,
+            mkv.data.len() as u64,
+            Some(DEFAULT_TIMESTAMP_SCALE),
+        );
+        assert_ne!(Outcome::from(variant), expected);
+
+        let path = temp_db();
+        let queue = queue_at(&server, &path).await;
+        queue.enable_track_filter();
+        queue.enable_track_filter_hiding();
+        queue.update_rules(|rules| rules.cues = every);
+        let queue = run(queue, job, &nzb(&[&clip])).await;
+        let video = file(queue.db(), job, ".mkv").await;
+        assert_eq!(stored(queue.db(), &video).await, Some(expected), "{job}");
+        let lines = filter_lines(&video.name);
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert!(lines[0].contains(" DEBUG "), "{lines:#?}");
+        assert!(lines[0].contains(&format!("mode={mode:?}")), "{lines:#?}");
+        if mode == Mode::Trim {
+            assert!(lines[0].contains("cues=trim "), "{lines:#?}");
+        }
         remove_set(&path);
     }
 }

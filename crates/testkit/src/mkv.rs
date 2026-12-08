@@ -87,9 +87,8 @@ pub const TRACK_SUBTITLE: u64 = 17;
 pub const CLUSTER_HEADER: u64 = 12;
 
 const APP: &str = "infinidysk-testkit";
-/// Milliseconds per Cluster.
-const CLUSTER_MS: u64 = 2000;
-/// Video frames and audio blocks per Cluster, one every 200 ms.
+/// Video frames and audio blocks per Cluster, evenly spaced: one every 200 ms at the
+/// default [`MkvSpec::cluster_ms`].
 const FRAMES_PER_CLUSTER: u64 = 10;
 
 /// What to generate.
@@ -110,12 +109,16 @@ pub struct MkvSpec {
     /// Indexes of clusters whose subtitle blocks the Cues leave out; Tags still count them.
     pub uncued_subtitle_clusters: Vec<usize>,
     /// `TimestampScale` in ns; [`DEFAULT_TIMESTAMP_SCALE`] (1 ms) unless set. Cluster and
-    /// block times and durations are written in its units, rounded down. A Cluster's 2 s
-    /// must fit a block's i16 time: at least 61,036 ns.
+    /// block times and durations are written in its units, rounded down. A Cluster's
+    /// [`Self::cluster_ms`] must fit a block's i16 time: at 2 s, at least 61,036 ns.
     pub timestamp_scale: u64,
     /// Byte widths of the Cluster sizes, used in turn from the first Cluster: 1, 2, 4 or
     /// 8. A width too small for a Cluster gives it 8, as does an empty list.
     pub cluster_size_widths: Vec<usize>,
+    /// Milliseconds per Cluster, 2000 unless set. Each Cluster starts with the one video
+    /// keyframe, so this is the gap between keyframes. At least 200, and it must fit a
+    /// block's i16 time at the [`Self::timestamp_scale`].
+    pub cluster_ms: u64,
 }
 
 /// mkvmerge's `TimestampScale`: 1 ms.
@@ -249,6 +252,7 @@ impl MkvSpec {
             uncued_subtitle_clusters: Vec::new(),
             timestamp_scale: DEFAULT_TIMESTAMP_SCALE,
             cluster_size_widths: Vec::new(),
+            cluster_ms: 2000,
         }
     }
 
@@ -269,7 +273,8 @@ impl MkvSpec {
                 float(
                     DURATION,
                     f64::from(
-                        u32::try_from(self.units(clusters as u64 * CLUSTER_MS)).unwrap_or(u32::MAX),
+                        u32::try_from(self.units(clusters as u64 * self.cluster_ms))
+                            .unwrap_or(u32::MAX),
                     ),
                 ),
             ],
@@ -328,7 +333,7 @@ impl MkvSpec {
         let tags_at = cues_at + cues.len() as u64;
         let tags = self
             .statistics
-            .then(|| statistics(&tracks, &frame_bytes, clusters as u64 * CLUSTER_MS));
+            .then(|| statistics(&tracks, &frame_bytes, clusters as u64 * self.cluster_ms));
 
         let mut positions = vec![(INFO, info_at), (TRACKS, tracks_at), (CUES, cues_at)];
         if self.statistics {
@@ -450,19 +455,20 @@ impl MkvSpec {
     ) -> (Vec<u8>, u64, Vec<Written>) {
         // (time in the cluster, track, keyframe, subtitle duration)
         let mut events: Vec<(u64, u64, bool, Option<u64>)> = Vec::new();
+        let frame_ms = self.cluster_ms / FRAMES_PER_CLUSTER;
         for frame in 0..FRAMES_PER_CLUSTER {
-            events.push((frame * 200, 1, frame == 0, None));
-            events.push((frame * 200 + 100, 2, true, None));
+            events.push((frame * frame_ms, 1, frame == 0, None));
+            events.push((frame * frame_ms + frame_ms / 2, 2, true, None));
         }
         for track in tracks.iter().filter(|t| t.track_type == TRACK_SUBTITLE) {
             if index == 0 || rng.below(2) == 0 {
-                let time = rng.below(CLUSTER_MS - 100);
+                let time = rng.below(self.cluster_ms - 100);
                 events.push((time, track.number, true, Some(1000 + rng.below(2000))));
             }
         }
         events.sort_by_key(|&(time, track, ..)| (time, track));
 
-        let timestamp = self.units(index * CLUSTER_MS);
+        let timestamp = self.units(index * self.cluster_ms);
         let mut body = uint(TIMESTAMP, timestamp);
         let mut written = Vec::new();
         let uncued = self
@@ -470,7 +476,7 @@ impl MkvSpec {
             .iter()
             .any(|&i| i as u64 == index);
         for (time, track, keyframe, duration) in events {
-            let time = self.units(index * CLUSTER_MS + time) - timestamp;
+            let time = self.units(index * self.cluster_ms + time) - timestamp;
             let duration = duration.map(|ms| self.units(ms));
             let len = match track {
                 1 => 100 + rng.below(200),
@@ -776,7 +782,7 @@ fn track_entry(track: &TrackRecord, encoded: bool) -> Vec<u8> {
 /// frame.
 fn block(track: u64, time: u64, flags: u8, payload: &[u8]) -> Vec<u8> {
     let mut body = vint(track);
-    // Cluster-relative times stay below CLUSTER_MS at a scale of 61,036 ns or more, inside i16.
+    // Cluster-relative times stay below `MkvSpec::cluster_ms`, inside i16 at its scale.
     body.extend_from_slice(&i16::try_from(time).unwrap_or(i16::MAX).to_be_bytes());
     body.push(flags);
     body.extend_from_slice(payload);

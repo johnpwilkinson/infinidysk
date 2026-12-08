@@ -1300,6 +1300,7 @@ fn set_rules(queue: &Queue, settings: &Settings) {
     queue.update_rules(|r| {
         r.check_percent = settings.health.import_check_percent;
         r.blocklist.clone_from(&settings.queue.extra_blocklist);
+        r.cues = settings.queue.served_cues.variant();
     });
 }
 
@@ -1771,6 +1772,38 @@ mod tests {
                 health_percent
             );
         }
+
+        drop(queue);
+        db.close().await;
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_served_cues_setting_reaches_the_import_rules() {
+        let path = std::env::temp_dir().join(format!("infinidysk-cues-{}.sqlite", ItemId::new()));
+        let db = Db::connect(&format!("sqlite:{}", path.display()))
+            .await
+            .expect("connect");
+        let queue = Queue::new(db.clone(), Arc::new(Client::new([])));
+
+        let mut settings = Settings::default();
+        settings.queue.served_cues = config::ServedCues {
+            variant: config::ServedCuesVariant::DenseStart,
+            every_s: 20,
+            dense_start_s: 300,
+            lean: true,
+            ..config::ServedCues::default()
+        };
+        set_rules(&queue, &settings);
+        queue.update_rules(|rules| {
+            assert_eq!(rules.cues, settings.queue.served_cues.variant());
+            assert!(!rules.cues.is_trim());
+        });
+        // Back to the default: the trim.
+        set_rules(&queue, &Settings::default());
+        queue.update_rules(|rules| assert!(rules.cues.is_trim()));
 
         drop(queue);
         db.close().await;

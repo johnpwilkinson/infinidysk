@@ -688,7 +688,13 @@ fn seekhead_listed_by_another_seekhead_is_followed() {
     file.data.extend(el(SEEK_HEAD, &el(SEEK, &seek)));
     segment_to_end(&mut file.data, segment_data);
 
-    assert_eq!(read_ok(&file).0, expected);
+    let mut read = read_ok(&file).0;
+    // The first SeekHead names the second, which names the Cues; each Seek is recorded.
+    let seeks: Vec<_> = read.seeks.iter().map(|s| (s.id, s.target)).collect();
+    assert!(seeks.contains(&(SEEK_HEAD, (segment_data + second_at) as u64)));
+    assert_eq!(seeks.last(), Some(&(CUES, file.cues.start)));
+    read.seeks.clone_from(&expected.seeks);
+    assert_eq!(read, expected);
 }
 
 #[test]

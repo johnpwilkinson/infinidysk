@@ -360,3 +360,60 @@ fn block_ranges(file: &GeneratedMkv, track: u64) -> Vec<Range<u64>> {
         .map(|b| b.cluster_at + 5 + b.relative..b.at + b.len)
         .collect()
 }
+
+#[test]
+fn a_short_cue_alone_in_its_cluster_is_read() {
+    // Every Cluster size 3 bytes wide: a 7-byte header, so each block starts 2 bytes into
+    // the reader's window, and one English block per Cluster.
+    let spec = MkvSpec {
+        cluster_size_widths: vec![3],
+        ..MkvSpec::text_subtitles(vec![SubtitleSpec::new(Some("eng"), Some("en"), false)])
+    };
+    let mut file = spec.generate();
+    let i = file
+        .blocks
+        .iter()
+        .position(|b| b.track == 3 && b.len >= 15)
+        .unwrap();
+    let block = file.blocks[i];
+    assert_eq!(
+        block.at - block.cluster_at - block.relative,
+        7,
+        "a 7-byte Cluster header"
+    );
+    assert_eq!(
+        file.blocks
+            .iter()
+            .filter(|b| b.track == 3 && b.cluster_at == block.cluster_at)
+            .count(),
+        1,
+        "the only English block in its Cluster"
+    );
+    // Make it a 13-byte BlockGroup of track 3: text "No", duration 100, then a Void over
+    // the rest of the old block, so the Cluster, the Cues and the Tags stay as written.
+    let short = [
+        0xA0, 0x8B, 0xA1, 0x86, 0x83, 0, 0, 0, b'N', b'o', 0x9B, 0x81, 100,
+    ];
+    let at = usize::try_from(block.at).unwrap();
+    let rest = usize::try_from(block.len).unwrap() - short.len();
+    file.data[at..at + short.len()].copy_from_slice(&short);
+    file.data[at + short.len()] = 0xEC;
+    file.data[at + short.len() + 1] = 0x80 | u8::try_from(rest - 2).unwrap();
+    file.blocks[i].len = short.len() as u64;
+    file.blocks[i].payload_start = block.at + 8;
+    file.blocks[i].payload_end = block.at + 10;
+    file.blocks[i].duration = Some(100);
+    assert_eq!(file.blocks[i].len, 13);
+
+    let (srt, log) = read(&file.data);
+    let srt = srt.unwrap();
+    assert_eq!(srt.track, 3);
+    assert_eq!(
+        srt.entries,
+        file.blocks.iter().filter(|b| b.track == 3).count()
+    );
+    assert_eq!(srt.text, file.srt(3));
+    let mut allowed = file.index_reads();
+    allowed.extend(block_ranges(&file, 3));
+    assert_within(&log, &allowed);
+}

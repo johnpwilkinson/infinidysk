@@ -40,12 +40,12 @@ pub const EXPERIMENTS: [Experiment; 7] = [
     Experiment {
         name: TRACK_FILTER,
         title: "Trim subtitle cue points",
-        description: "When a Matroska file is imported, works out how to remove the cue points of its subtitle tracks from its index without moving a byte, keeping every track, and stores that with the file. Files are still served unchanged.",
+        description: "When a Matroska file is imported, works out how to remove the cue points of its subtitle tracks from its index without moving a byte, keeping every track, and stores that with the file. While this is on, those files are served with the change applied through every way into them (WebDAV, /view, FUSE and STRM). Files imported while it was off are served unchanged.",
     },
     Experiment {
         name: TRACK_FILTER_HIDE,
         title: "Hide surplus subtitle tracks",
-        description: "Needs \"Trim subtitle cue points\" on. When a Matroska file with more than 8 subtitle tracks is imported, works out how to hide all but its English subtitle tracks (the first one and any forced ones) without moving a byte, and stores that with the file. A file that cannot be patched that way gets the trim. Files are still served unchanged.",
+        description: "Needs \"Trim subtitle cue points\" on. When a Matroska file with more than 8 subtitle tracks is imported, works out how to hide all but its English subtitle tracks (the first one and any forced ones) without moving a byte, and stores that with the file. A file that cannot be patched that way gets the trim. While \"Trim subtitle cue points\" is on, those files are served with the change applied through every way into them (WebDAV, /view, FUSE and STRM), and a hidden track's blocks are hidden only where their bytes show they are. Files imported while it was off are served unchanged.",
     },
     Experiment {
         name: ENGLISH_SUBTITLES,

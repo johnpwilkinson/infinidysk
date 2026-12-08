@@ -13,6 +13,7 @@
 mod fence;
 mod hide;
 mod live;
+mod patch;
 mod reader;
 mod scope;
 mod session;
@@ -26,6 +27,7 @@ use std::time::Instant;
 
 use infinidysk_core::name::fold;
 use infinidysk_core::subtitle::{SRT_SUFFIX, srt_name};
+use infinidysk_core::track_filter::{Outcome, Patch};
 use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, blob};
 use infinidysk_db::{Db, HealthState, Item, QueueEntry, Subtitle};
 use infinidysk_nntp::Client;
@@ -235,6 +237,8 @@ pub struct Vfs {
     deleted: Arc<hide::Deleted>,
     /// List and serve the SRT files stored with videos.
     subtitles: bool,
+    /// Whether files are served with their stored track-filter patch.
+    track_filter: bool,
 }
 
 // ponytail: a fixed 64 MB, about 570k segments; make it a setting if libraries outgrow it.
@@ -297,6 +301,7 @@ impl Vfs {
             ),
             deleted: Arc::default(),
             subtitles: false,
+            track_filter: false,
         }
     }
 
@@ -313,6 +318,15 @@ impl Vfs {
     #[must_use]
     pub const fn with_repair_publisher(mut self) -> Self {
         self.publisher = true;
+        self
+    }
+
+    /// Serves each file's stored track-filter patch: every read of a file with a stored
+    /// patch returns the patched bytes. The app sets it from the `track-filter`
+    /// experiment.
+    #[must_use]
+    pub const fn with_track_filter(mut self) -> Self {
+        self.track_filter = true;
         self
     }
 
@@ -814,6 +828,10 @@ impl Vfs {
                 let session =
                     self.sessions
                         .start(item.id, item.path.clone(), item.size.unwrap_or(0), origin);
+                let side = self
+                    .stored_patch(item.id)
+                    .await?
+                    .map(|patch| (patch, self.analysis(current.clone()), version.clone()));
                 let reader = live::Opened {
                     db: self.db.clone(),
                     item: current,
@@ -830,6 +848,12 @@ impl Vfs {
                     watch: Some(session.watch()),
                 }
                 .reader(&meta, source, version)?;
+                let reader = match side {
+                    Some((patch, side, version)) => {
+                        patched(reader, patch, side, &meta, source, version)
+                    }
+                    None => reader,
+                };
                 Ok(Some(Handle::new(reader, Some(session))))
             }
             _ => Ok(None),
@@ -846,7 +870,19 @@ impl Vfs {
             version,
             _lease,
         } = self.opening(item).await?;
-        let mut reader = live::Opened {
+        let patch = self.stored_patch(item.id).await?;
+        let opened = self.analysis(item);
+        let Some(patch) = patch else {
+            return analysis_reader(opened, &meta, source, version);
+        };
+        let reader = analysis_reader(opened.clone(), &meta, source, version.clone())?;
+        Ok(patched(reader, patch, opened, &meta, source, version))
+    }
+
+    /// The options of an analysis reader: shared cache, minimum read window, no session,
+    /// fault reports, gaps or watch, so reads fail instead of zero-filling.
+    fn analysis(&self, item: Item) -> live::Opened {
+        live::Opened {
             db: self.db.clone(),
             item,
             client: Arc::clone(&self.client),
@@ -858,11 +894,31 @@ impl Vfs {
             gaps: None,
             watch: None,
         }
-        .reader(&meta, source, version)?;
-        if let Reader::Live(live) = &mut reader {
-            live.settle_publications();
+    }
+
+    /// The item's stored track-filter patch to serve: `None` with the switch off, when
+    /// none is stored, or when the stored one is unreadable.
+    async fn stored_patch(&self, item: ItemId) -> Result<Option<Patch>, Error> {
+        if !self.track_filter {
+            return Ok(None);
         }
-        Ok(reader)
+        // ponytail: one query and one decode per open, a few MB at most for a large Cues;
+        // cache decoded patches beside `metas` if range requests make opens frequent.
+        let Some(raw) = self.db.track_filter(item).await? else {
+            return Ok(None);
+        };
+        match blob::decode_track_filter(&raw) {
+            Ok(Outcome::Patch(patch)) => Ok(Some(patch)),
+            Ok(Outcome::NoPatch { .. }) => Ok(None),
+            Err(error) => {
+                tracing::warn!(
+                    item = %item,
+                    reason = %error,
+                    "the stored track-filter patch is unreadable; serving the file unchanged"
+                );
+                Ok(None)
+            }
+        }
     }
 
     async fn opening(&self, item: &Item) -> Result<Opening, Error> {
@@ -974,6 +1030,43 @@ impl Vfs {
     pub fn open_meta(&self, meta: &FileMeta) -> Result<Reader, Error> {
         Ok(Reader::new(meta, None, &self.client, &self.budget, None, 0, None, None)?.into_strict())
     }
+}
+
+/// An analysis reader from `opened`: one that follows repair publications waits for an
+/// active one to end, since it holds no read lease.
+/// `reader` with `patch` applied; `side` opens the strict reader that checks provider
+/// bytes.
+fn patched(
+    reader: Reader,
+    patch: Patch,
+    side: live::Opened,
+    meta: &Arc<FileMeta>,
+    source: Option<(BlobId, i64)>,
+    version: Option<ReadVersion>,
+) -> Reader {
+    let build: patch::Build = {
+        let meta = Arc::clone(meta);
+        Arc::new(move || analysis_reader(side.clone(), &meta, source, version.clone()))
+    };
+    Reader::Patched(Box::new(patch::Patched::new(
+        reader,
+        Arc::new(patch),
+        meta,
+        build,
+    )))
+}
+
+fn analysis_reader(
+    opened: live::Opened,
+    meta: &Arc<FileMeta>,
+    source: Option<(BlobId, i64)>,
+    version: Option<ReadVersion>,
+) -> Result<Reader, Error> {
+    let mut reader = opened.reader(meta, source, version)?;
+    if let Reader::Live(live) = &mut reader {
+        live.settle_publications();
+    }
+    Ok(reader)
 }
 
 /// Hidden files wait for their replacement and are not served.

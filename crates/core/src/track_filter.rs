@@ -601,6 +601,12 @@ impl HiddenBlock {
 
     /// Whether `bytes`, which start at the block (up to [`BLOCK_PROBE`] of them), are a
     /// `SimpleBlock` of this track, or a `BlockGroup` whose first Block is.
+    ///
+    /// Everything it reads stays inside the declared sizes: a `SimpleBlock`'s track number
+    /// ends within its body; a `BlockGroup`'s children up to its Block, and the Block's
+    /// track number, end within the group, and that number ends within the Block's body.
+    /// An element of unknown size is no block, and so is one whose bytes up to its track
+    /// number are not all in `bytes`.
     #[must_use]
     pub fn is_block(&self, bytes: &[u8]) -> bool {
         let bytes = bytes.get(..BLOCK_PROBE).unwrap_or(bytes);
@@ -608,32 +614,38 @@ impl HiddenBlock {
     }
 }
 
-/// The track number of the `SimpleBlock` or `BlockGroup` that starts `bytes`.
+/// The track number of the `SimpleBlock` or `BlockGroup` that starts `bytes`, read only
+/// inside the declared sizes (see [`HiddenBlock::is_block`]).
 fn block_track(bytes: &[u8]) -> Option<u64> {
-    let track = |body: &[u8]| vint(body).ok().map(|(track, _)| track);
     let (id, body, size) = element_header(bytes).ok()?;
+    let end = body.checked_add(usize::try_from(size?).ok()?)?;
     match id {
-        SIMPLE_BLOCK => track(bytes.get(body..)?),
+        SIMPLE_BLOCK => track_within(bytes, body, end),
         BLOCK_GROUP => {
-            let end = size
-                .and_then(|size| usize::try_from(size).ok())
-                .and_then(|size| body.checked_add(size))
-                .map_or(bytes.len(), |end| end.min(bytes.len()));
             let mut pos = body;
             while pos < end {
                 let child = bytes.get(pos..)?;
-                let (id, child_body, size) = element_header(child).ok()?;
-                if id == BLOCK {
-                    return track(child.get(child_body..)?);
+                let (id, child_header, size) = element_header(child).ok()?;
+                let child_body = pos.checked_add(child_header)?;
+                let child_end = child_body.checked_add(usize::try_from(size?).ok()?)?;
+                if child_end > end {
+                    return None;
                 }
-                pos = pos
-                    .checked_add(child_body)?
-                    .checked_add(usize::try_from(size?).ok()?)?;
+                if id == BLOCK {
+                    return track_within(bytes, child_body, child_end);
+                }
+                pos = child_end;
             }
             None
         }
         _ => None,
     }
+}
+
+/// The track number that starts the block body at `body`, when it ends by `end`.
+fn track_within(bytes: &[u8], body: usize, end: usize) -> Option<u64> {
+    let (track, len) = vint(bytes.get(body..)?).ok()?;
+    (body.checked_add(len)? <= end).then_some(track)
 }
 
 #[cfg(test)]
@@ -878,5 +890,65 @@ mod tests {
         }
         assert!(block.is_block(&[0xA3, 0x84, 0x85, 0, 0, 0x80]));
         assert!(block.is_block(&[0xA0, 0x88, 0x9B, 0x81, 1, 0xA1, 0x83, 0x85, 0, 0]));
+    }
+
+    #[test]
+    fn a_track_number_past_the_declared_size_is_no_block() {
+        let block = HiddenBlock {
+            track: 5,
+            cluster_at: 0,
+            relative: 0,
+        };
+        for bytes in [
+            // A SimpleBlock of size 0, track 5 right after it.
+            &[0xA3, 0x80, 0x85, 0, 0, 0x80][..],
+            // A Block of size 0 inside a group that would hold track 5.
+            &[0xA0, 0x86, 0xA1, 0x80, 0x85, 0, 0, 0x80],
+            // A group that ends before its Block.
+            &[0xA0, 0x82, 0x9B, 0x80, 0xA1, 0x83, 0x85, 0, 0],
+            // A Block that runs past the end of its group.
+            &[0xA0, 0x83, 0xA1, 0x83, 0x85, 0, 0],
+            // A group that ends inside the Block's header.
+            &[0xA0, 0x81, 0xA1, 0x83, 0x85, 0, 0],
+            // Unknown sizes: the SimpleBlock, the group, the Block.
+            &[0xA3, 0xFF, 0x85, 0, 0, 0x80],
+            &[0xA0, 0xFF, 0xA1, 0x83, 0x85, 0, 0],
+            &[0xA0, 0x85, 0xA1, 0xFF, 0x85, 0, 0],
+            // A 2-byte track number cut off by the Block's size.
+            &[0xA0, 0x84, 0xA1, 0x81, 0x40, 0x05],
+        ] {
+            assert!(!block.is_block(bytes), "{bytes:x?}");
+        }
+        // A 2-byte track number that fits.
+        assert!(block.is_block(&[0xA0, 0x84, 0xA1, 0x82, 0x40, 0x05]));
+    }
+
+    #[test]
+    fn apply_leaves_a_malformed_block() {
+        let patch = Patch {
+            mode: Mode::Hide,
+            hidden: vec![5],
+            edits: Vec::new(),
+            blocks: vec![HiddenBlock {
+                track: 5,
+                cluster_at: 0,
+                relative: 0,
+            }],
+        };
+        let cluster = [0x1F, 0x43, 0xB6, 0x75, 0x88];
+        for block in [
+            &[0xA3, 0x80, 0x85, 0, 0, 0x80][..],
+            &[0xA0, 0x86, 0xA1, 0x80, 0x85, 0, 0, 0x80],
+        ] {
+            let file = [&cluster[..], block].concat();
+            let mut patched = file.clone();
+            patch.apply(&mut patched);
+            assert_eq!(patched, file, "{block:x?}");
+        }
+        let file = [&cluster[..], &[0xA3, 0x84, 0x85, 0, 0, 0x80]].concat();
+        let mut patched = file.clone();
+        patch.apply(&mut patched);
+        assert_eq!(patched[5], VOID);
+        assert_eq!(patched[6..], file[6..]);
     }
 }

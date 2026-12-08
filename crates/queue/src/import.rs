@@ -15,7 +15,7 @@ use infinidysk_archive::crypt::{Derived, Kdf};
 use infinidysk_archive::{Format, rar};
 use infinidysk_core::crypt::Crypt;
 use infinidysk_core::trace::{self, Causes, Probe, Trace};
-use infinidysk_core::track_filter::{Mode, Outcome};
+use infinidysk_core::track_filter::{CuesVariant, Mode, Outcome};
 use infinidysk_core::{
     BlobId, FileMeta, FilePart, MultipartFile, NzbFile, Par2Proof, media, repair::Omitted,
 };
@@ -103,6 +103,8 @@ pub struct Rules {
     pub blocklist: Vec<String>,
     /// Media kinds the Arrs owning each lowercased category import.
     pub owners: HashMap<String, Vec<media::Kind>>,
+    /// The Cues a track-filter trim patch serves; the default is the trim's own.
+    pub cues: CuesVariant,
 }
 
 impl Default for Rules {
@@ -111,6 +113,7 @@ impl Default for Rules {
             check_percent: media::SAMPLE_PERCENT,
             blocklist: Vec::new(),
             owners: HashMap::new(),
+            cues: CuesVariant::default(),
         }
     }
 }
@@ -958,7 +961,8 @@ async fn plan(
 /// Obfuscated names are replaced using `release`. Encrypted archives open with
 /// `password`. Every provider request is counted in `progress`. At a 100 % sample,
 /// `verifier` runs each output's first health check, returned by output index. With a
-/// `track_filter` mode, each video's subtitle patch is worked out last, by output index too.
+/// `track_filter` mode, each video's subtitle patch is worked out last, by output index too,
+/// serving the Cues `rules.cues` names in [`Mode::Trim`].
 /// A job holding only an NZB file returns that file instead, as SABnzbd queues it.
 /// With `subtitles`, each MKV output gets the English SRT of its own subtitle blocks
 /// when one can be made, after the checks; nothing about it fails the import.
@@ -1056,7 +1060,7 @@ pub async fn import(
         "import steps"
     );
     let track_filters = if let Some(mode) = track_filter {
-        track_filter::work_out(job, &outputs, mode).await
+        track_filter::work_out(job, &outputs, mode, rules.cues).await
     } else {
         Vec::new()
     };

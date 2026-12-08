@@ -15,6 +15,13 @@
 //!   is listed, so its one-byte element ID becomes a Void ID. A cue point that names any
 //!   hidden track is dropped whole, so a kept track's position in the same point (a video
 //!   keyframe cued at the same time) goes with it.
+//!
+//! In [`Mode::Trim`], [`work_out_cues`] can serve thinner Cues than the trim: a
+//! [`CuesVariant`] keeps fewer cue points, drops what a seek does not need from each kept
+//! one, or voids the Cues. Each is still one or more same-length overwrites stored as a
+//! [`Mode::Trim`] patch, and the default variant is the trim.
+
+mod cues;
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -25,6 +32,8 @@ use crate::ByteRange;
 use crate::mkv::{
     self, CLUSTER, CUES, CuePoint, Cues, Mkv, Track, TrackKind, element_header, vint,
 };
+
+pub use self::cues::{BUDGET_BYTES_PER_POINT, CuesVariant, Keep, budget_every_ms, work_out_cues};
 
 /// Files with at most this many subtitle tracks are left alone.
 pub const SUBTITLE_THRESHOLD: usize = 8;
@@ -38,6 +47,12 @@ const SIMPLE_BLOCK: u32 = 0xA3;
 const BLOCK_GROUP: u32 = 0xA0;
 const BLOCK: u32 = 0xA1;
 const CUE_TRACK_POSITIONS: u32 = 0xB7;
+const CUE_RELATIVE_POSITION: u32 = 0xF0;
+const CUE_DURATION: u32 = 0xB2;
+const CUE_BLOCK_NUMBER: u32 = 0x5378;
+/// The children a lean `CueTrackPositions` loses, exactly these three; every other child
+/// (`CueTrack`, `CueClusterPosition`, `CueCodecState`, `CueReference`) stays.
+const LEAN_DROPS: [u32; 3] = [CUE_RELATIVE_POSITION, CUE_DURATION, CUE_BLOCK_NUMBER];
 /// The ID of an EBML Void element, which a hidden block's ID becomes.
 pub const VOID: u8 = 0xEC;
 
@@ -126,6 +141,12 @@ pub enum NoPatch {
     CuesGap,
     #[error("the Cues hold no cue points of subtitle tracks")]
     NoSubtitleCues,
+    /// A [`CuesVariant`] other than the trim cannot be worked out for this file.
+    #[error("the Cues variant cannot apply: {0}")]
+    Variant(&'static str),
+    /// A [`CuesVariant`] would serve the Cues byte for byte as they are.
+    #[error("the Cues variant leaves the Cues as they are")]
+    CuesUnchanged,
 }
 
 /// What [`work_out`] decided for one file, as it is stored.
@@ -185,12 +206,7 @@ pub fn work_out(read: Result<Mkv, mkv::Error>, mode: Mode) -> Result<Patch, NoPa
 fn trim(mkv: &Mkv) -> Result<Patch, NoPatch> {
     let cues = mkv.cues.as_ref().ok_or(NoPatch::NoCues)?;
     unique_track_numbers(mkv)?;
-    let subtitles: Vec<u64> = mkv
-        .tracks
-        .iter()
-        .filter(|t| t.kind == TrackKind::Subtitle)
-        .map(|t| t.number)
-        .collect();
+    let subtitles = subtitle_numbers(mkv);
     if !subtitles.iter().any(|&track| mkv.cue_count(track) > 0) {
         return Err(NoPatch::NoSubtitleCues);
     }
@@ -201,6 +217,15 @@ fn trim(mkv: &Mkv) -> Result<Patch, NoPatch> {
         edits: vec![edit],
         blocks: Vec::new(),
     })
+}
+
+/// Track numbers of the subtitle tracks, in track order.
+fn subtitle_numbers(mkv: &Mkv) -> Vec<u64> {
+    mkv.tracks
+        .iter()
+        .filter(|t| t.kind == TrackKind::Subtitle)
+        .map(|t| t.number)
+        .collect()
 }
 
 /// Refuses two `TrackEntries` with one track number: their blocks and cues cannot be told
@@ -370,7 +395,7 @@ fn trim_cues(cues: &Cues, subtitles: &[u64]) -> Result<Option<Edit>, NoPatch> {
             .all(|p| !subtitles.contains(&p.track))
         {
             kept.push(Cow::Borrowed(bytes));
-        } else if let Some(rewritten) = trim_point(bytes, point, subtitles)
+        } else if let Some(rewritten) = trim_point(bytes, point, subtitles, false)
             .map_err(|reason| corrupt(point.range.start, reason))?
         {
             kept.push(Cow::Owned(rewritten));
@@ -381,11 +406,14 @@ fn trim_cues(cues: &Cues, subtitles: &[u64]) -> Result<Option<Edit>, NoPatch> {
 
 /// The `CuePoint` in `bytes` without the `CueTrackPositions` of `subtitles`; `None` when
 /// it is left with none. `point.positions` holds one position per `CueTrackPositions`
-/// child, in child order, as the reader read them from these bytes.
+/// child, in child order, as the reader read them from these bytes. With `lean`, each kept
+/// `CueTrackPositions` also loses its [`LEAN_DROPS`] children (see [`without_children`]);
+/// without it, each kept child keeps its bytes.
 fn trim_point(
     bytes: &[u8],
     point: &CuePoint,
     subtitles: &[u64],
+    lean: bool,
 ) -> Result<Option<Vec<u8>>, &'static str> {
     const BAD: &str = "a CuePoint unlike the one the reader read";
     let (_, header_len, size) = element_header(bytes).map_err(|_| BAD)?;
@@ -417,6 +445,10 @@ fn trim_point(
                 continue;
             }
             kept_any = true;
+            if lean {
+                out.extend(without_children(child, &LEAN_DROPS)?);
+                continue;
+            }
         }
         out.extend_from_slice(child);
     }
@@ -426,13 +458,50 @@ fn trim_point(
     if !kept_any {
         return Ok(None);
     }
-    // Shorter than the old body, so it fits the old size field.
+    // No longer than the old body, so it fits the old size field.
     let body_len = out.len().checked_sub(header_len).ok_or(BAD)?;
     let size = size_field(body_len as u64, size_len).ok_or(BAD)?;
     out.get_mut(id_len..header_len)
         .ok_or(BAD)?
         .copy_from_slice(&size);
     Ok(Some(out))
+}
+
+/// The master element in `bytes` without its children whose IDs are in `drop`: its ID, a
+/// size field of its old size field's length holding the new body length, then its other
+/// children in order, each byte for byte.
+fn without_children(bytes: &[u8], drop: &[u32]) -> Result<Vec<u8>, &'static str> {
+    const BAD: &str = "a CueTrackPositions that cannot be read";
+    let (_, header_len, size) = element_header(bytes).map_err(|_| BAD)?;
+    let id_len = bytes.first().ok_or(BAD)?.leading_zeros() as usize + 1;
+    let size_len = header_len.checked_sub(id_len).ok_or(BAD)?;
+    let body = bytes.get(header_len..).ok_or(BAD)?;
+    if size.and_then(|size| usize::try_from(size).ok()) != Some(body.len()) {
+        return Err(BAD);
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    out.extend_from_slice(bytes.get(..header_len).ok_or(BAD)?);
+    let mut pos = 0;
+    while pos < body.len() {
+        let rest = body.get(pos..).ok_or(BAD)?;
+        let (id, child_header, child_size) = element_header(rest).map_err(|_| BAD)?;
+        let end = child_size
+            .and_then(|size| usize::try_from(size).ok())
+            .and_then(|size| child_header.checked_add(size))
+            .ok_or(BAD)?;
+        let child = rest.get(..end).ok_or(BAD)?;
+        pos = pos.checked_add(end).ok_or(BAD)?;
+        if !drop.contains(&id) {
+            out.extend_from_slice(child);
+        }
+    }
+    // No longer than the old body, so it fits the old size field.
+    let body_len = out.len().checked_sub(header_len).ok_or(BAD)?;
+    let size = size_field(body_len as u64, size_len).ok_or(BAD)?;
+    out.get_mut(id_len..header_len)
+        .ok_or(BAD)?
+        .copy_from_slice(&size);
+    Ok(out)
 }
 
 /// Where the Cues body starts, and the length of the Cues size field.
@@ -853,6 +922,38 @@ mod tests {
         expected.extend([VOID, 0x83, 0, 0, 0]);
         assert_eq!(edit.at, 100);
         assert_eq!(edit.bytes, expected);
+    }
+
+    #[test]
+    fn lean_keeps_only_the_track_and_the_cluster_of_each_kept_position() {
+        let position = |track| CuePosition {
+            track,
+            cluster_at: 0,
+            relative: Some(0),
+        };
+        // CueTime 7, then CueTrackPositions of track 1 whose size field is 2 bytes long
+        // (CueTrack, CueClusterPosition, CueRelativePosition, CueDuration,
+        // CueBlockNumber), then one of track 3.
+        let bytes = [
+            0xBB, 0x9B, 0xB3, 0x81, 0x07, 0xB7, 0x40, 0x10, 0xF7, 0x81, 1, 0xF1, 0x81, 0x20, 0xF0,
+            0x81, 0x05, 0xB2, 0x81, 0x09, 0x53, 0x78, 0x81, 0x02, 0xB7, 0x83, 0xF7, 0x81, 3,
+        ];
+        let point = CuePoint {
+            time: 7,
+            positions: vec![position(1), position(3)],
+            range: ByteRange::default(),
+        };
+        let lean = trim_point(&bytes, &point, &[3], true).unwrap().unwrap();
+        assert_eq!(
+            lean,
+            [
+                0xBB, 0x8C, 0xB3, 0x81, 0x07, 0xB7, 0x40, 0x06, 0xF7, 0x81, 1, 0xF1, 0x81, 0x20
+            ]
+        );
+        // Without `lean`, the kept position keeps its bytes.
+        let trimmed = trim_point(&bytes, &point, &[3], false).unwrap().unwrap();
+        assert_eq!(trimmed[2..], bytes[2..24]);
+        assert_eq!(trimmed[1], 0x96); // a 22-byte body
     }
 
     #[test]

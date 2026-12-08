@@ -49,7 +49,7 @@ pub use self::network::{Network, ProviderProxy};
 pub use self::performance::{Performance, Preset, Tuning};
 use self::providers::first_day;
 pub use self::providers::{Provider, Quota, QuotaPeriod};
-pub use self::queue::Queue;
+pub use self::queue::{Queue, ServedCues, ServedCuesVariant};
 pub use self::rclone_rc::RcloneRc;
 pub use self::sab::Sab;
 pub use self::update::UpdateSettings;
@@ -105,6 +105,9 @@ fn invalid(path: &'static str, message: String) -> Error {
 const CHECK_PERCENT: RangeInclusive<u8> = 5..=100;
 const QUEUE_CONCURRENCY: RangeInclusive<u8> = 1..=10;
 const NZB_RETENTION_DAYS: RangeInclusive<u32> = 0..=3650;
+const SERVED_CUES_EVERY_S: RangeInclusive<u32> = 1..=3600;
+const SERVED_CUES_DENSE_START_S: RangeInclusive<u32> = 0..=36_000;
+const SERVED_CUES_BUDGET_MAX_S: RangeInclusive<u32> = 1..=3600;
 const READ_AHEAD_MB: RangeInclusive<u32> = 1..=1250;
 const MEMORY_CACHE_MB: RangeInclusive<u32> = 16..=65_536;
 const DISK_CACHE_GB: RangeInclusive<u32> = 1..=100_000;
@@ -306,6 +309,25 @@ impl Settings {
             &mut self.queue.nzb_retention_days,
             &NZB_RETENTION_DAYS,
             d.queue.nzb_retention_days,
+        );
+        let (cues, default_cues) = (&mut self.queue.served_cues, &d.queue.served_cues);
+        reset(
+            "queue.served_cues.every_s",
+            &mut cues.every_s,
+            &SERVED_CUES_EVERY_S,
+            default_cues.every_s,
+        );
+        reset(
+            "queue.served_cues.dense_start_s",
+            &mut cues.dense_start_s,
+            &SERVED_CUES_DENSE_START_S,
+            default_cues.dense_start_s,
+        );
+        reset(
+            "queue.served_cues.budget_max_s",
+            &mut cues.budget_max_s,
+            &SERVED_CUES_BUDGET_MAX_S,
+            default_cues.budget_max_s,
         );
         if self.sab.manual_category.trim().is_empty() {
             reset_warning(
@@ -521,6 +543,24 @@ impl Settings {
             "NZB retention days",
             self.queue.nzb_retention_days,
             &NZB_RETENTION_DAYS,
+        )?;
+        check(
+            "queue.served_cues.every_s",
+            "Served cue spacing",
+            self.queue.served_cues.every_s,
+            &SERVED_CUES_EVERY_S,
+        )?;
+        check(
+            "queue.served_cues.dense_start_s",
+            "Dense start",
+            self.queue.served_cues.dense_start_s,
+            &SERVED_CUES_DENSE_START_S,
+        )?;
+        check(
+            "queue.served_cues.budget_max_s",
+            "Longest budget spacing",
+            self.queue.served_cues.budget_max_s,
+            &SERVED_CUES_BUDGET_MAX_S,
         )?;
         self.queue.extra_blocklist = self
             .queue
@@ -1598,5 +1638,68 @@ mod tests {
         }
         // The saved start can differ, so the comparison waits for the saved settings.
         supplied(&[("INFINIDYSK__MAINTENANCE__WINDOW__END", "03:00")]).unwrap();
+    }
+
+    #[test]
+    fn served_cues_default_to_the_trim() {
+        let settings = fresh(&[], DEFAULT_CACHE_DIR).unwrap();
+        assert_eq!(settings.queue.served_cues, ServedCues::default());
+        assert!(settings.queue.served_cues.variant().is_trim());
+    }
+
+    #[test]
+    fn served_cues_out_of_range_are_reset_on_load_and_refused_by_validation() {
+        let stored = serde_json::json!({
+            "queue": {"served_cues": {
+                "variant": "every",
+                "every_s": 0,
+                "dense_start_s": 36_001,
+                "budget_max_s": 3601,
+                "lean": true,
+            }}
+        });
+        let Value::Object(stored) = stored else {
+            unreachable!("a JSON object")
+        };
+        let loaded = effective(&stored, &[], DEFAULT_CACHE_DIR).unwrap();
+        assert_eq!(
+            loaded.queue.served_cues,
+            ServedCues {
+                variant: ServedCuesVariant::Every,
+                lean: true,
+                ..ServedCues::default()
+            }
+        );
+
+        // (the setting at fault, every_s, dense_start_s, budget_max_s)
+        for (path, every_s, dense_start_s, budget_max_s) in [
+            ("queue.served_cues.every_s", 0, 600, 15),
+            ("queue.served_cues.every_s", 3601, 600, 15),
+            ("queue.served_cues.dense_start_s", 10, 36_001, 15),
+            ("queue.served_cues.budget_max_s", 10, 600, 0),
+            ("queue.served_cues.budget_max_s", 10, 600, 3601),
+        ] {
+            let mut settings = Settings::default();
+            settings.queue.served_cues = ServedCues {
+                every_s,
+                dense_start_s,
+                budget_max_s,
+                ..ServedCues::default()
+            };
+            let error = settings.check_values().expect_err(path);
+            assert_eq!(error.path(), Some(path));
+        }
+        let mut edges = Settings::default();
+        edges.queue.served_cues = ServedCues {
+            every_s: 3600,
+            dense_start_s: 0,
+            budget_max_s: 1,
+            ..ServedCues::default()
+        };
+        edges.check_values().unwrap();
+
+        let error = supplied(&[("INFINIDYSK__QUEUE__SERVED_CUES__BUDGET_MAX_S", "0")])
+            .expect_err("a variable is checked, never reset");
+        assert_eq!(error.path(), Some("queue.served_cues.budget_max_s"));
     }
 }

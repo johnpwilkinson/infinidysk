@@ -984,6 +984,7 @@ mod tests {
                 ],
             }),
             info: None,
+            seeks: Vec::new(),
         };
         // Another track's cue without a position does not matter.
         let blocks = located(

@@ -725,6 +725,8 @@ impl Vfs {
         source: Option<(BlobId, i64)>,
         version: Option<ReadVersion>,
     ) -> Result<Reader, Error> {
+        // ponytail: one query and one decode per open, a few MB at most for a large Cues;
+        // cache decoded patches beside `metas` if range requests make opens frequent.
         let Some(raw) = self.db.track_filter(item).await? else {
             return Ok(reader);
         };

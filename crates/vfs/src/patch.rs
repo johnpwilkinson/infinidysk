@@ -212,17 +212,17 @@ impl Patched {
                 .saturating_add(buf.remaining() as u64)
                 .min(self.size);
             let window = self.pos..end;
-            let touches = match &self.side {
-                Side::Idle(checks) => self.touches(checks, &window),
-                Side::Busy(_) => true,
+            let Side::Idle(checks) = &self.side else {
+                continue;
             };
-            if window.is_empty() || !touches {
+            if window.is_empty() || !self.touches(checks, &window) {
                 let before = buf.filled().len();
                 ready!(Pin::new(&mut self.inner).poll_read(cx, buf))?;
                 self.pos += (buf.filled().len() - before) as u64;
                 return Poll::Ready(Ok(()));
             }
 
+            // Held aside while the main read runs; put back unless the checks start.
             let checks = match std::mem::replace(
                 &mut self.side,
                 Side::Busy(Box::pin(std::future::pending())),
@@ -415,8 +415,11 @@ fn slice_of<'a>(bytes: &'a mut [u8], at: u64, piece: &Range<u64>) -> Option<&'a 
 }
 
 /// Where each segment starts, in file offsets; `None` when segments do not map to file
-/// offsets one to one (encrypted members).
+/// offsets one to one (encrypted members) or their sizes are guesses (untrusted).
 fn segment_starts(meta: &FileMeta) -> Option<Vec<u64>> {
+    if !meta.segment_lists().iter().all(|s| s.sizes_trusted) {
+        return None;
+    }
     match meta {
         FileMeta::Nzb(file) => {
             let mut starts = Vec::with_capacity(file.segments.items.len());
@@ -638,6 +641,47 @@ mod tests {
         assert!(!p.touches(checks, &(133..140)));
         assert_eq!(p.candidates(&(125..126)).collect::<Vec<_>>(), vec![0]);
         assert_eq!(p.candidates(&(0..125)).count(), 0);
+    }
+
+    #[tokio::test]
+    async fn seeks_on_one_handle_read_the_patched_bytes() {
+        let source: Vec<u8> = (0..200u8).collect();
+        let patch = Patch {
+            mode: Mode::Trim,
+            hidden: Vec::new(),
+            edits: vec![Edit {
+                at: 10,
+                bytes: vec![0xFF; 5],
+            }],
+            blocks: Vec::new(),
+        };
+        let mut patched = source.clone();
+        patch.apply_edits(0, &mut patched);
+        let side = source.clone();
+        let mut p = Patched::new(
+            reader(source.clone()),
+            Arc::new(patch),
+            Arc::new(FileMeta::Nzb(NzbFile {
+                segments: segments(&[200]),
+                proof: None,
+            })),
+            Arc::new(move || Ok(reader(side.clone()))),
+        );
+        for (at, n) in [(0, 20), (12, 2), (5, 7), (100, 50), (14, 3), (0, 200)] {
+            assert_eq!(p.seek(SeekFrom::Start(at)).await.unwrap(), at);
+            let at = usize::try_from(at).unwrap();
+            let mut got = vec![0; n];
+            p.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, patched[at..at + n], "{n} at {at}");
+        }
+        assert_eq!(p.seek(SeekFrom::Current(-191)).await.unwrap(), 9);
+        let mut got = [0; 4];
+        p.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, patched[9..13]);
+        assert_eq!(p.seek(SeekFrom::End(-189)).await.unwrap(), 11);
+        let mut rest = Vec::new();
+        p.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, patched[11..]);
     }
 
     #[tokio::test]

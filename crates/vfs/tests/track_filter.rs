@@ -775,34 +775,36 @@ async fn the_cache_keeps_the_source() {
 async fn a_restart_serves_the_stored_patch() {
     let file = generated();
     let source = &file.data;
-    let patch = patch_of(source, Mode::Hide);
-    let patched = applied(source, &patch);
-    let lib = library(
-        &[Spec {
-            name: "a.mkv",
-            data: source,
-            filter: Some(stored(&patch)),
-        }],
-        |_, _| false,
-    )
-    .await;
-    let Library {
-        server: _server,
-        client,
-        db,
-        path,
-        files,
-        ..
-    } = lib;
-    db.close().await;
-    drop(db);
-    let db = Db::connect(&format!("sqlite:{}", path.display()))
-        .await
-        .unwrap();
-    let vfs = Vfs::new(db, client, Budget::new(1 << 22), 1 << 20, "/mnt")
-        .with_cache(cache())
-        .with_track_filter();
-    assert!(read_all(&vfs, &files[0]).await == patched);
+    for mode in MODES {
+        let patch = patch_of(source, mode);
+        let patched = applied(source, &patch);
+        let lib = library(
+            &[Spec {
+                name: "a.mkv",
+                data: source,
+                filter: Some(stored(&patch)),
+            }],
+            |_, _| false,
+        )
+        .await;
+        let Library {
+            server: _server,
+            client,
+            db,
+            path,
+            files,
+            ..
+        } = lib;
+        db.close().await;
+        drop(db);
+        let db = Db::connect(&format!("sqlite:{}", path.display()))
+            .await
+            .unwrap();
+        let vfs = Vfs::new(db, client, Budget::new(1 << 22), 1 << 20, "/mnt")
+            .with_cache(cache())
+            .with_track_filter();
+        assert!(read_all(&vfs, &files[0]).await == patched, "{mode:?}");
+    }
 }
 
 /// Collects WARN events as `message reason=…` lines.

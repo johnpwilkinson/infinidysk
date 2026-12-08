@@ -323,6 +323,24 @@ async fn the_srt_made_on_request_is_the_one_made_at_import_from_the_same_reads()
         made.read_bytes,
         ranges.iter().map(|r| r.end - r.start).sum::<u64>()
     );
+    // The same bytes are fetched for the SRT in both modes: at import, those of the
+    // reader's articles (fetched by the subtitle step, or by the import before it); on
+    // request, those of every fetch, so an article fetched twice counts twice.
+    let for_the_srt_at_import: Vec<String> = at_import
+        .served
+        .iter()
+        .filter(|id| wanted.contains(*id))
+        .cloned()
+        .collect();
+    assert_eq!(
+        fetched(&posted, &served),
+        fetched(&posted, &for_the_srt_at_import),
+        "fetched more than once on request: {:?}",
+        served
+            .iter()
+            .filter(|id| served.iter().filter(|other| other == id).count() > 1)
+            .collect::<BTreeSet<_>>()
+    );
     println!(
         "fetched on request {} bytes, at import {} bytes beyond the import's own {} \
          (file {} bytes, {} rounds)",

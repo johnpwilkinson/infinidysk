@@ -115,6 +115,45 @@ impl Db {
         subtitle_rows(rows)
     }
 
+    /// Stores the SRT file `blob` (encoded, of an SRT `size` bytes long) with file `item`,
+    /// and announces its folder's listing. `false`, storing nothing, when the item is gone,
+    /// is a folder, or has an SRT already.
+    pub async fn store_subtitle(
+        &self,
+        item: ItemId,
+        blob: &[u8],
+        size: u64,
+    ) -> Result<bool, Error> {
+        const STORE: &str = "UPDATE items SET subtitle_blob = $2, subtitle_size = $3 \
+                             WHERE id = $1 AND subtitle_blob IS NULL AND meta_blob IS NOT NULL \
+                             RETURNING path";
+        let id = BlobId::new();
+        let path = on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            sqlx::query("INSERT INTO blobs (id, data) VALUES ($1, $2)")
+                .bind(id.0)
+                .bind(blob)
+                .execute(&mut *tx)
+                .await?;
+            let path: Option<String> = sqlx::query_scalar(STORE)
+                .bind(item.0)
+                .bind(id.0)
+                .bind(size.cast_signed())
+                .fetch_optional(&mut *tx)
+                .await?;
+            // Dropped without a commit, the transaction takes the blob back.
+            if path.is_some() {
+                tx.commit().await?;
+            }
+            path
+        });
+        let Some(path) = path else {
+            return Ok(false);
+        };
+        self.listing_changed(|| ListingChange::Items([(path, Some(item))].into()));
+        Ok(true)
+    }
+
     /// Children of `parent` that are the directory of a completed download, by name.
     pub async fn completed_dirs(&self, parent: ItemId) -> Result<Vec<Item>, Error> {
         let sql = select_items!(

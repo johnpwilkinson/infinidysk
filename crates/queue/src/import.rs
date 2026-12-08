@@ -50,6 +50,7 @@ pub use inspect::{
     Inspector, Level, Timings,
 };
 pub use progress::{Progress, Snapshot, Step};
+pub use subtitle::{OnRequest, Playing, Unmade, on_request};
 
 /// Requests in flight per import, across its steps.
 ///
@@ -496,6 +497,9 @@ struct Job {
     waits: Mutex<Causes>,
     /// Set for a dry run: the inspection's budget and what the planner saw.
     inspection: Option<Arc<inspect::Run>>,
+    /// What the job's requests count as: [`Workload::Queue`] for imports, whose bodies the
+    /// segment cache keeps, [`Workload::Health`] for an SRT made on request, whose it does not.
+    workload: Workload,
 }
 
 impl Job {
@@ -611,7 +615,7 @@ impl Articles for Job {
         Box::pin(async move {
             let (_slot, probe) = self.slot().await;
             self.progress.request();
-            let found = self.client.stat(id, Workload::Queue, Some(&probe)).await;
+            let found = self.client.stat(id, self.workload, Some(&probe)).await;
             self.progress.answer();
             self.done(&probe);
             found
@@ -645,11 +649,11 @@ impl Articles for Job {
                 }
                 let body = if self.inspected() {
                     self.client
-                        .body_unremembered(id, Workload::Queue, Some(&probe), expect)
+                        .body_unremembered(id, self.workload, Some(&probe), expect)
                         .await?
                 } else {
                     self.client
-                        .provider_body_with(id, Workload::Queue, Some(&probe), None, expect)
+                        .provider_body_with(id, self.workload, Some(&probe), None, expect)
                         .await?
                 };
                 Ok(body.data)
@@ -692,7 +696,22 @@ fn job(
     source: Option<(BlobId, i64)>,
     repair: bool,
 ) -> Arc<Job> {
-    Arc::new(Job {
+    Arc::new(bare(
+        client, rules, password, progress, inspection, source, repair,
+    ))
+}
+
+/// A [`job`] not yet shared, so its fields can still be set.
+fn bare(
+    client: &Arc<Client>,
+    rules: &Rules,
+    password: Option<&str>,
+    progress: Arc<Progress>,
+    inspection: Option<Arc<inspect::Run>>,
+    source: Option<(BlobId, i64)>,
+    repair: bool,
+) -> Job {
+    Job {
         client: Arc::clone(client),
         source,
         repair,
@@ -704,7 +723,8 @@ fn job(
         keys: Mutex::default(),
         waits: Mutex::default(),
         inspection,
-    })
+        workload: Workload::Queue,
+    }
 }
 
 /// The files of `nzb` before filtering and naming: first articles, PAR2 names, segment

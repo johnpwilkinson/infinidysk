@@ -1,4 +1,4 @@
-use infinidysk_core::{BlobId, ItemKind, JobId};
+use infinidysk_core::{BlobId, ItemId, ItemKind, JobId};
 use infinidysk_db::{
     Db, HealthState, HealthStatus, HistoryEntry, Item, JobStatus, ListingChange, QueueEntry,
     Recheck,
@@ -311,4 +311,63 @@ pub(super) async fn track_filter_blobs_live_and_die_with_their_item(db: &Db, url
         "the NZB is kept for its retention"
     );
     assert_eq!(db.item(dir.id).await.expect("query"), None);
+}
+
+/// An SRT made after the import is stored once, on a file that has its metadata, and its
+/// file's listing is announced; a store that stores nothing announces nothing and leaves
+/// no blob.
+pub(super) async fn subtitles_stored_after_the_import(db: &Db) {
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    let content = db
+        .item(ItemId::CONTENT)
+        .await
+        .expect("query")
+        .expect("seeded");
+    let dir = Item::child(&content, "made-later", ItemKind::Directory).expect("valid");
+    let mut file = Item::child(&dir, "a.mkv", ItemKind::NzbFile).expect("valid");
+    let meta = BlobId::new();
+    file.meta_blob = Some(meta);
+    db.insert(&[dir.clone(), file.clone()], &[(meta, b"meta")])
+        .await
+        .expect("insert");
+    let mut listings = db.subscribe_listings();
+    let blobs = db.blob_ids().await.expect("query").len();
+
+    assert!(db.store_subtitle(file.id, b"made", 7).await.expect("store"));
+    let Ok(ListingChange::Items(items)) = listings.try_recv() else {
+        panic!("a stored SRT announces its file");
+    };
+    assert_eq!(&items[..], [(file.path.clone(), Some(file.id))]);
+    assert!(matches!(listings.try_recv(), Err(TryRecvError::Empty)));
+    let made = db.subtitle(file.id).await.expect("query").expect("stored");
+    assert_eq!(made.size, 7);
+    assert_eq!(
+        db.blob(made.blob).await.expect("query").as_deref(),
+        Some(&b"made"[..])
+    );
+
+    // A second store, a missing id and a folder store nothing.
+    assert!(
+        !db.store_subtitle(file.id, b"again", 9)
+            .await
+            .expect("store")
+    );
+    assert!(
+        !db.store_subtitle(ItemId::new(), b"none", 4)
+            .await
+            .expect("store")
+    );
+    assert!(!db.store_subtitle(dir.id, b"dir", 3).await.expect("store"));
+    assert!(matches!(listings.try_recv(), Err(TryRecvError::Empty)));
+    assert_eq!(db.subtitle(file.id).await.expect("query"), Some(made));
+    assert_eq!(db.subtitle(dir.id).await.expect("query"), None);
+    assert_eq!(
+        db.blob_ids().await.expect("query").len(),
+        blobs + 1,
+        "only the stored SRT added a blob"
+    );
+
+    db.delete_item(dir.id).await.expect("delete");
+    assert_eq!(db.blob(made.blob).await.expect("query"), None);
 }

@@ -34,7 +34,8 @@ pub use self::arr::{ArrInstance, ArrOptions, ArrProfile};
 pub use self::auth::{Auth, AuthMode, Oidc};
 use self::experiments::known_experiments;
 pub(crate) use self::experiments::{
-    ENGLISH_SUBTITLES, IDLE_MEMORY_TRIM, TRACK_FILTER, TRACK_FILTER_HIDE,
+    ENGLISH_SUBTITLES, ENGLISH_SUBTITLES_ON_REQUEST, IDLE_MEMORY_TRIM, TRACK_FILTER,
+    TRACK_FILTER_HIDE,
 };
 pub use self::experiments::{EXPERIMENTS, Experiment};
 pub use self::health::{Health, UnownedAction};

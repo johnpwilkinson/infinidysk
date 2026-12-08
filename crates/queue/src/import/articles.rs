@@ -5,7 +5,7 @@
 
 use std::future::Future;
 
-use infinidysk_nntp::{Body, Expect, Workload};
+use infinidysk_nntp::{Body, Expect};
 use tokio::task::JoinSet;
 
 use super::{Error, Job, STAT_ATTEMPTS, WINDOW};
@@ -61,11 +61,11 @@ pub(super) async fn fetch(job: &Job, id: &str, begin: Option<u64>) -> Result<Opt
     job.progress.request();
     let body = if job.inspected() {
         job.client
-            .body_unremembered(id, Workload::Queue, Some(&probe), expect)
+            .body_unremembered(id, job.workload, Some(&probe), expect)
             .await
     } else {
         job.client
-            .body_with(id, Workload::Queue, Some(&probe), None, expect)
+            .body_with(id, job.workload, Some(&probe), None, expect)
             .await
     };
     job.progress.answer();
@@ -98,7 +98,7 @@ pub(super) async fn stat(job: &Job, id: &str) -> Result<bool, Error> {
     let mut attempt = 0;
     let found = loop {
         job.progress.request();
-        let found = job.client.stat(id, Workload::Queue, Some(&probe)).await;
+        let found = job.client.stat(id, job.workload, Some(&probe)).await;
         job.progress.answer();
         match found {
             Ok(()) => break Ok(true),

@@ -543,7 +543,8 @@ pub(crate) use select_items;
 const SUBTREE_BLOBS: &str = "WITH RECURSIVE sub (id) AS ( \
         SELECT id FROM items WHERE id = $1 \
         UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id) \
-    SELECT meta_blob, nzb_blob, subtitle_blob FROM items WHERE id IN (SELECT id FROM sub)";
+    SELECT meta_blob, nzb_blob, track_filter_blob, subtitle_blob FROM items \
+     WHERE id IN (SELECT id FROM sub)";
 
 /// `(parent, nzb)` of folder `$1` when nothing but `$2` is left in it.
 const EMPTY_DIR: &str = "SELECT parent_id, nzb_blob FROM items d WHERE id = $1 AND kind = 1 \
@@ -556,6 +557,8 @@ macro_rules! unreferenced {
             "NOT EXISTS (SELECT 1 FROM items WHERE meta_blob = ",
             $id,
             " OR nzb_blob = ",
+            $id,
+            " OR track_filter_blob = ",
             $id,
             " OR subtitle_blob = ",
             $id,
@@ -616,10 +619,11 @@ pub(crate) use release_nzb;
 macro_rules! delete_subtree {
     ($db:expr, $tx:ident, $id:expr) => {{
         let id: Uuid = $id;
-        let refs: Vec<(Option<Uuid>, Option<Uuid>, Option<Uuid>)> = sqlx::query_as(SUBTREE_BLOBS)
-            .bind(id)
-            .fetch_all(&mut *$tx)
-            .await?;
+        let refs: Vec<(Option<Uuid>, Option<Uuid>, Option<Uuid>, Option<Uuid>)> =
+            sqlx::query_as(SUBTREE_BLOBS)
+                .bind(id)
+                .fetch_all(&mut *$tx)
+                .await?;
         let mut parent: Option<Uuid> =
             sqlx::query_scalar("SELECT parent_id FROM items WHERE id = $1")
                 .bind(id)
@@ -632,9 +636,11 @@ macro_rules! delete_subtree {
             .await?
             .rows_affected();
         let (mut meta, mut nzbs): (Vec<Uuid>, Vec<Uuid>) = (Vec::new(), Vec::new());
-        for (m, n, subtitle) in refs {
+        // Track-filter blobs go with the metadata ones: only their item references them.
+        for (m, n, t, subtitle) in refs {
             meta.extend(m);
             nzbs.extend(n);
+            meta.extend(t);
             // A subtitle blob belongs to its item alone, as a metadata blob does.
             meta.extend(subtitle);
         }

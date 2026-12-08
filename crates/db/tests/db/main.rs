@@ -10,7 +10,9 @@ use infinidysk_db::{
     HealthStatus, HistoryEntry, HistoryQuery, Item, JobStatus, MediaProbe, OwnedFile, QueueEntry,
     Recheck, Repair, Subtitle, SubtreeStats,
 };
-use items::listing_changes_follow_committed_writes;
+use items::{
+    listing_changes_follow_committed_writes, track_filter_blobs_live_and_die_with_their_item,
+};
 use maintenance::{adoption_during_cleanup_keeps_the_item, unlinked, unread_jobs};
 use media_probe::media_probes;
 use replacements::{
@@ -525,13 +527,14 @@ async fn exercise(db: &Db) {
             &[out.clone()],
             &[],
             &[],
+            &[],
             std::slice::from_ref(&handoff)
         )
         .await
         .expect("finish")
     );
     assert!(
-        !db.finish_job(&history, &[], &[], &[], &[])
+        !db.finish_job(&history, &[], &[], &[], &[], &[])
             .await
             .expect("finish"),
         "a job no longer queued is not finished twice"
@@ -1086,6 +1089,7 @@ async fn sqlite_storage_round_trips() {
     let db = Db::connect(&url).await.expect("connect");
     exercise(&db).await;
     adoption_during_cleanup_keeps_the_item(&db, &url).await;
+    track_filter_blobs_live_and_die_with_their_item(&db, &url).await;
     let names = unicode_names(&db).await;
     unicode_names_match(&db, &names).await;
     db.close().await;
@@ -1148,6 +1152,7 @@ async fn postgres_storage_round_trips() {
     let db = Db::connect(&url).await.expect("connect");
     exercise(&db).await;
     adoption_during_cleanup_keeps_the_item(&db, &url).await;
+    track_filter_blobs_live_and_die_with_their_item(&db, &url).await;
     let names = unicode_names(&db).await;
     unicode_names_match(&db, &names).await;
     db.close().await;

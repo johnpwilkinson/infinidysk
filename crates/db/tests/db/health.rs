@@ -80,7 +80,7 @@ pub(super) async fn first_checks(db: &Db) {
     let checks = [(good.id, healthy.clone()), (broken.id, suspect.clone())];
     let items = [dir, good.clone(), broken.clone()];
     assert!(
-        db.finish_job(&history, &items, &[], &checks, &[])
+        db.finish_job(&history, &items, &[], &checks, &[], &[])
             .await
             .expect("finish")
     );

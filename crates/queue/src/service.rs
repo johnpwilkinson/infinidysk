@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
-use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, JobId, blob, media, name::fold};
+use infinidysk_core::{
+    BlobId, FileMeta, ItemId, ItemKind, JobId, blob, media, name::fold, track_filter,
+};
 use infinidysk_db::{
     Change, Db, FirstCheck, Handoff, HistoryEntry, Item, JobStatus, QueueEntry, Subtitle, now_ms,
 };
@@ -151,6 +153,8 @@ pub struct Queue {
     par2: AtomicBool,
     /// Imports make each MKV's English SRT from its own subtitle blocks.
     subtitles: AtomicBool,
+    track_filter: AtomicBool,
+    track_filter_hide: AtomicBool,
     /// An inspection is running; one at a time.
     inspecting: AtomicBool,
 }
@@ -237,6 +241,8 @@ enum Outcome {
         checks: Vec<Option<FirstCheck>>,
         /// SRT files by output index; empty when none were made.
         subtitles: Vec<Option<Vec<u8>>>,
+        /// Track-filter outcomes by output index.
+        track_filters: Vec<Option<track_filter::Outcome>>,
         /// Posting time, Unix seconds.
         released: Option<i64>,
         /// The NZB found in the job's content that the files came from.
@@ -320,6 +326,8 @@ impl Queue {
             verifier: OnceLock::new(),
             par2: AtomicBool::new(false),
             subtitles: AtomicBool::new(false),
+            track_filter: AtomicBool::new(false),
+            track_filter_hide: AtomicBool::new(false),
             inspecting: AtomicBool::new(false),
         }
     }
@@ -347,6 +355,30 @@ impl Queue {
     /// blocks, with its item.
     pub fn enable_subtitles(&self) {
         self.subtitles.store(true, Ordering::Release);
+    }
+
+    /// Work out, at import, how to remove the cue points of each video file's subtitle
+    /// tracks (the trim), and store it with the file (the `track-filter` experiment).
+    pub fn enable_track_filter(&self) {
+        self.track_filter.store(true, Ordering::Release);
+    }
+
+    /// Prefer the patch that hides surplus subtitle tracks, and fall back to the trim when
+    /// a file has none (the `track-filter-hide` experiment). No effect unless
+    /// [`Queue::enable_track_filter`] was called.
+    pub fn enable_track_filter_hiding(&self) {
+        self.track_filter_hide.store(true, Ordering::Release);
+    }
+
+    /// The track filter's mode at import: `None` while it is off.
+    fn track_filter_mode(&self) -> Option<track_filter::Mode> {
+        if !self.track_filter.load(Ordering::Acquire) {
+            None
+        } else if self.track_filter_hide.load(Ordering::Acquire) {
+            Some(track_filter::Mode::Hide)
+        } else {
+            Some(track_filter::Mode::Trim)
+        }
     }
 
     /// Counts an import at a 100 % sample as each file's first health check, run by
@@ -775,6 +807,7 @@ impl Queue {
                 outputs,
                 checks,
                 subtitles,
+                track_filters,
                 released,
                 inner,
             } => {
@@ -782,6 +815,7 @@ impl Queue {
                     outputs: &outputs,
                     checks: &checks,
                     subtitles: &subtitles,
+                    track_filters: &track_filters,
                 };
                 self.publish(job, started, made, released, inner).await
             }
@@ -820,7 +854,11 @@ impl Queue {
     async fn fail(&self, job: &QueueEntry, started: Instant, reason: String) -> Result<(), Error> {
         tracing::warn!(job = %job.id, %reason, "import failed");
         let history = history(job, started, JobStatus::Failed, Some(reason), None);
-        if self.db.finish_job(&history, &[], &[], &[], &[]).await? {
+        if self
+            .db
+            .finish_job(&history, &[], &[], &[], &[], &[])
+            .await?
+        {
             self.count(FAILED, 1);
             self.count(IMPORT_MS, elapsed_ms(started));
         }
@@ -829,6 +867,10 @@ impl Queue {
 
     /// Writes a successful import's folder, files and history; the caller holds `serial`,
     /// so the folder found free stays free until the write. `inner` replaces the job's NZB.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one caller; each is a separate part of the attempt's result"
+    )]
     async fn publish(
         &self,
         job: &QueueEntry,
@@ -841,6 +883,7 @@ impl Queue {
             outputs,
             checks,
             subtitles,
+            track_filters,
         } = made;
         let content = self
             .db
@@ -895,6 +938,26 @@ impl Queue {
             blobs.push((subtitle.blob, data));
             srts.push((item, subtitle));
         }
+        let mut links = Vec::new();
+        for &(item, i) in &files {
+            let Some(Some(outcome)) = track_filters.get(i) else {
+                continue;
+            };
+            match blob::encode_track_filter(outcome) {
+                Ok(bytes) => {
+                    let id = BlobId::new();
+                    blobs.push((id, bytes));
+                    links.push((item, id));
+                }
+                // The import never fails for the track filter; the file gets no outcome.
+                Err(error) => tracing::debug!(
+                    target: "infinidysk_queue::import",
+                    file = %outputs[i].path.join("/"),
+                    reason = %error,
+                    "track filter: could not encode the outcome; nothing stored"
+                ),
+            }
+        }
         let blobs: Vec<(BlobId, &[u8])> = blobs.iter().map(|(id, b)| (*id, b.as_slice())).collect();
         let checks: Vec<(ItemId, FirstCheck)> = files
             .iter()
@@ -902,7 +965,7 @@ impl Queue {
             .collect();
         let finished = self
             .db
-            .finish_job_with_subtitles(&history, &items, &blobs, &checks, &srts, handoffs)
+            .finish_job_with_subtitles(&history, &items, &blobs, &checks, &links, &srts, handoffs)
             .await;
         if !matches!(finished, Ok(true))
             && let (Some(writer), Some(written)) = (self.handoff.get(), &written)
@@ -1001,6 +1064,7 @@ impl Queue {
                         .map(|source| (source.nzb(), source.generation())),
                     source.is_some(),
                     self.subtitles.load(Ordering::Acquire),
+                    self.track_filter_mode(),
                 ) => imported,
             };
             let raw = match imported {
@@ -1008,6 +1072,7 @@ impl Queue {
                     outputs,
                     checks,
                     subtitles,
+                    track_filters,
                 }) => {
                     if let Some(source) = &source
                         && self.db.repair_source(repair_owner).await?.as_ref() != Some(source)
@@ -1020,6 +1085,7 @@ impl Queue {
                         outputs,
                         checks,
                         subtitles,
+                        track_filters,
                         released: parsed.files.iter().filter_map(|f| f.date).min(),
                         inner,
                     });
@@ -1235,12 +1301,14 @@ impl Queue {
 
 type Blobs = Vec<(BlobId, Vec<u8>)>;
 
-/// What a successful import made: outputs, and by output index, first checks and SRTs.
+/// What a successful import made: outputs, and by output index, first checks, SRTs and
+/// track-filter outcomes.
 #[derive(Clone, Copy)]
 struct Made<'a> {
     outputs: &'a [Output],
     checks: &'a [Option<FirstCheck>],
     subtitles: &'a [Option<Vec<u8>>],
+    track_filters: &'a [Option<track_filter::Outcome>],
 }
 
 /// Each SRT of `subtitles` (by output index) as a new blob for the item of its output in

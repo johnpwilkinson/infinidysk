@@ -1359,13 +1359,19 @@ async fn serves_every_api_on_one_port_and_applies_settings_live() {
     let (code, body) = send(addr, &admin_request("GET", "/api/v1/settings", "")).await;
     assert_eq!(code, "HTTP/1.1 200 OK");
     let mut view = serde_json::from_str::<Value>(&body).unwrap();
-    assert!(
-        view["experiments"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|entry| entry["name"] == "idle-memory-trim")
-    );
+    let experiments = view["experiments"].as_array().unwrap();
+    assert!(experiments.iter().any(|e| e["name"] == "idle-memory-trim"));
+    for (name, title) in [
+        ("track-filter", "Trim subtitle cue points"),
+        ("track-filter-hide", "Hide surplus subtitle tracks"),
+    ] {
+        assert!(
+            experiments
+                .iter()
+                .any(|e| e["name"] == name && e["title"] == title),
+            "{name}"
+        );
+    }
     let mut settings = view["settings"].take();
     assert_eq!(settings["webdav"]["password"], "********");
     settings["webdav"]["user"] = "dav".into();

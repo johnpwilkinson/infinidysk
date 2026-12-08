@@ -15,6 +15,7 @@ use infinidysk_archive::crypt::{Derived, Kdf};
 use infinidysk_archive::{Format, rar};
 use infinidysk_core::crypt::Crypt;
 use infinidysk_core::trace::{self, Causes, Probe, Trace};
+use infinidysk_core::track_filter::{Mode, Outcome};
 use infinidysk_core::{
     BlobId, FileMeta, FilePart, MultipartFile, NzbFile, Par2Proof, media, repair::Omitted,
 };
@@ -34,6 +35,7 @@ mod outputs;
 mod par2;
 mod progress;
 mod subtitle;
+mod track_filter;
 mod volume;
 
 use archive::{expand, rar_set, sevenzip_set};
@@ -151,6 +153,9 @@ pub enum Imported {
         /// English SRT files made from MKVs' own subtitle blocks, by output index; empty
         /// unless the import was asked for them.
         subtitles: Vec<Option<Vec<u8>>>,
+        /// What the track filter worked out for each video, by output index; empty when
+        /// the `track-filter` experiment is off.
+        track_filters: Vec<Option<Outcome>>,
     },
     /// The job holds this NZB file in place of a release, as posted (plain, gzip or bzip2).
     Nzb(Vec<u8>),
@@ -952,7 +957,8 @@ async fn plan(
 /// missing media data, broken archives and media of the wrong kind fail the import.
 /// Obfuscated names are replaced using `release`. Encrypted archives open with
 /// `password`. Every provider request is counted in `progress`. At a 100 % sample,
-/// `verifier` runs each output's first health check, returned by output index.
+/// `verifier` runs each output's first health check, returned by output index. With a
+/// `track_filter` mode, each video's subtitle patch is worked out last, by output index too.
 /// A job holding only an NZB file returns that file instead, as SABnzbd queues it.
 /// With `subtitles`, each MKV output gets the English SRT of its own subtitle blocks
 /// when one can be made, after the checks; nothing about it fails the import.
@@ -972,6 +978,7 @@ pub async fn import(
     source: Option<(BlobId, i64)>,
     repair: bool,
     subtitles: bool,
+    track_filter: Option<Mode>,
 ) -> Result<Imported, Error> {
     let started = Instant::now();
     let job = &job(client, rules, password, progress, None, source, repair);
@@ -1048,10 +1055,16 @@ pub async fn import(
         decode_ms = wait_ms(waits.decode),
         "import steps"
     );
+    let track_filters = if let Some(mode) = track_filter {
+        track_filter::work_out(job, &outputs, mode).await
+    } else {
+        Vec::new()
+    };
     Ok(Imported::Files {
         outputs,
         checks: first_checks,
         subtitles,
+        track_filters,
     })
 }
 

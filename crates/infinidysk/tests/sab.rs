@@ -177,7 +177,11 @@ async fn add_list_report_storage_and_delete() {
         download_dir: None,
         ..done.clone()
     };
-    assert!(db.finish_job(&failed, &[], &[], &[], &[]).await.unwrap());
+    assert!(
+        db.finish_job(&failed, &[], &[], &[], &[], &[])
+            .await
+            .unwrap()
+    );
     let (code, body) = send(
         &app,
         get(&format!("mode=retry&value={id},{}&apikey=key", done.id)),
@@ -440,7 +444,7 @@ async fn shared_category_consent_follows_all_submitters_after_history_pruning() 
             storage: None,
         };
         assert!(
-            db.finish_job(&history, &[category, dir], &[], &[], &[])
+            db.finish_job(&history, &[category, dir], &[], &[], &[], &[])
                 .await
                 .unwrap()
         );

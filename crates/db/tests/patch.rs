@@ -1322,6 +1322,8 @@ async fn additive_migration_keeps_existing_files_and_starts_their_generation_at_
             ALTER TABLE items DROP COLUMN user_action_at;
             ALTER TABLE items DROP COLUMN unread_consent;
             ALTER TABLE queue DROP COLUMN unread_consent;
+            DROP INDEX items_track_filter_blob;
+            ALTER TABLE items DROP COLUMN track_filter_blob;
             DROP INDEX items_subtitle_blob;
             ALTER TABLE items DROP COLUMN subtitle_blob;
             ALTER TABLE items DROP COLUMN subtitle_size;

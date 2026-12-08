@@ -12,9 +12,11 @@ pub struct Experiment {
 }
 
 pub(crate) const IDLE_MEMORY_TRIM: &str = "idle-memory-trim";
+pub(crate) const TRACK_FILTER: &str = "track-filter";
+pub(crate) const TRACK_FILTER_HIDE: &str = "track-filter-hide";
 pub(crate) const ENGLISH_SUBTITLES: &str = "english-subtitles";
 
-pub const EXPERIMENTS: [Experiment; 5] = [
+pub const EXPERIMENTS: [Experiment; 7] = [
     Experiment {
         name: IDLE_MEMORY_TRIM,
         title: "Release unused memory when idle",
@@ -34,6 +36,16 @@ pub const EXPERIMENTS: [Experiment; 5] = [
         name: "weight-large",
         title: "Large articles use a whole connection",
         description: "Articles of 2.1 MB or more count as a full connection's pipeline, so a deep pipeline cannot stack them on one connection. Matters most with a high pipeline depth.",
+    },
+    Experiment {
+        name: TRACK_FILTER,
+        title: "Trim subtitle cue points",
+        description: "When a Matroska file is imported, works out how to remove the cue points of its subtitle tracks from its index without moving a byte, keeping every track, and stores that with the file. Files are still served unchanged.",
+    },
+    Experiment {
+        name: TRACK_FILTER_HIDE,
+        title: "Hide surplus subtitle tracks",
+        description: "Needs \"Trim subtitle cue points\" on. When a Matroska file with more than 8 subtitle tracks is imported, works out how to hide all but its English subtitle tracks (the first one and any forced ones) without moving a byte, and stores that with the file. A file that cannot be patched that way gets the trim. Files are still served unchanged.",
     },
     Experiment {
         name: ENGLISH_SUBTITLES,

@@ -92,7 +92,7 @@ struct Library {
     articles: Vec<Vec<Article>>,
 }
 
-fn segments(articles: &[Article], len: usize) -> Segments {
+fn segments(articles: &[Article], len: usize, trusted: bool) -> Segments {
     Segments {
         items: articles
             .iter()
@@ -103,7 +103,7 @@ fn segments(articles: &[Article], len: usize) -> Segments {
                 fallbacks: Vec::new(),
             })
             .collect(),
-        sizes_trusted: true,
+        sizes_trusted: trusted,
         ..Segments::default()
     }
 }
@@ -111,6 +111,15 @@ fn segments(articles: &[Article], len: usize) -> Segments {
 /// Stores `specs` as one finished job, through the queue path that links track-filter
 /// blobs, and serves their articles except the ones `missing(file, index)` names.
 async fn library(specs: &[Spec<'_>], missing: impl Fn(usize, usize) -> bool) -> Library {
+    library_sized(specs, missing, true).await
+}
+
+/// [`library`], with segment sizes marked `trusted` or not.
+async fn library_sized(
+    specs: &[Spec<'_>],
+    missing: impl Fn(usize, usize) -> bool,
+    trusted: bool,
+) -> Library {
     let articles: Vec<Vec<Article>> = specs
         .iter()
         .enumerate()
@@ -160,7 +169,7 @@ async fn library(specs: &[Spec<'_>], missing: impl Fn(usize, usize) -> bool) -> 
     let (mut items, mut blobs, mut filters) = (vec![job.clone()], Vec::new(), Vec::new());
     for (spec, list) in specs.iter().zip(&articles) {
         let meta = FileMeta::Nzb(NzbFile {
-            segments: segments(list, spec.data.len()),
+            segments: segments(list, spec.data.len(), trusted),
             proof: None,
         });
         let mut item = Item::child(&job, spec.name, ItemKind::NzbFile).unwrap();
@@ -685,6 +694,131 @@ async fn missing_articles_stay_as_playback_fills_them() {
         assert_eq!(failed.kind(), source_failed.kind(), "{mode:?}");
         assert_eq!(lib.articles[0].len(), data.len().div_ceil(ARTICLE));
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_handle_reads_the_patched_file_across_seeks() {
+    let file = generated();
+    let source = &file.data;
+    let len = source.len();
+    for mode in MODES {
+        let patch = patch_of(source, mode);
+        let patched = applied(source, &patch);
+        let lib = library(
+            &[Spec {
+                name: "a.mkv",
+                data: source,
+                filter: Some(stored(&patch)),
+            }],
+            |_, _| false,
+        )
+        .await;
+        let vfs = lib.vfs(true, &cache());
+        let mut handle = vfs
+            .open(&Node::Item(lib.files[0].clone()), origin())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut spots: Vec<usize> = patch
+            .edits
+            .iter()
+            .map(|e| usize::try_from(e.at).unwrap() + 3)
+            .collect();
+        spots.extend(block_ids(&file, &patch).into_iter().take(8));
+        for spot in spots {
+            // Read across the spot, then seek back into what was read, past it, before
+            // it, and by a relative step, all on the one handle.
+            for (at, n) in [
+                (spot.saturating_sub(50), 100),
+                (spot.saturating_sub(20), 40),
+                (spot + 500, 64),
+                (spot.saturating_sub(200), 300),
+            ] {
+                let at = at.min(len);
+                let n = n.min(len - at);
+                handle.seek(SeekFrom::Start(at as u64)).await.unwrap();
+                let mut got = vec![0; n];
+                handle.read_exact(&mut got).await.unwrap();
+                assert!(got == patched[at..at + n], "{mode:?}: {n} at {at}");
+            }
+            let back = handle.seek(SeekFrom::Current(-150)).await.unwrap();
+            let at = usize::try_from(back).unwrap();
+            let mut big = vec![0; 9000.min(len - at)];
+            let n = handle.read(&mut big).await.unwrap();
+            assert!(
+                n > 0 && big[..n] == patched[at..at + n],
+                "{mode:?}: read at {at}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn untrusted_sizes_patch_only_windows_the_provider_has() {
+    // Sizes not trusted: the patch layer cannot map segments, so it checks each read
+    // window as a whole.
+    let file = generated();
+    for mode in MODES {
+        let patch = patch_of(&file.data, mode);
+        let lib = library_sized(
+            &[Spec {
+                name: "a.mkv",
+                data: &file.data,
+                filter: Some(stored(&patch)),
+            }],
+            |_, _| false,
+            false,
+        )
+        .await;
+        let vfs = lib.vfs(true, &cache());
+        assert!(
+            read_all(&vfs, &lib.files[0]).await == applied(&file.data, &patch),
+            "{mode:?}"
+        );
+    }
+
+    let wide = generated_wide();
+    let (patch, missing, _) = trim_with_missing_articles(&wide);
+    let source = &wide.data;
+    let patched = applied(source, &patch);
+    let lib = library_sized(
+        &[Spec {
+            name: "a.mkv",
+            data: source,
+            filter: Some(stored(&patch)),
+        }],
+        |_, index| missing.contains(&index),
+        false,
+    )
+    .await;
+    let item = &lib.files[0];
+    let vfs = lib.vfs(true, &cache());
+    vfs.set_gap_tolerance(false);
+    let (filled, gone) = zero_filled(source, &missing);
+    let read = read_all(&vfs, item).await;
+    let edit = patch.edits[0].range();
+    let edit = usize::try_from(edit.start).unwrap()..usize::try_from(edit.end).unwrap();
+    for (i, &byte) in read.iter().enumerate() {
+        if gone[i] {
+            assert_eq!(byte, 0, "missing byte {i} stays as playback fills it");
+        } else if edit.contains(&i) {
+            assert!(byte == patched[i] || byte == source[i], "edit byte {i}");
+        } else {
+            assert_eq!(byte, filled[i], "byte {i}");
+        }
+    }
+    // A window wholly inside a present article of the Cues is patched; one inside the
+    // missing article stays zero-filled.
+    let cues = articles_of(wide.cues.clone());
+    let end = usize::try_from(wide.cues.end).unwrap();
+    let present = (cues.start + 1) * ARTICLE..((cues.start + 2) * ARTICLE).min(end);
+    let absent = cues.start * ARTICLE..(cues.start + 1) * ARTICLE;
+    assert!(missing.contains(&cues.start) && !missing.contains(&(cues.start + 1)));
+    let read = read_range(&vfs, item, present.clone()).await;
+    assert!(read == patched[present], "present Cues article");
+    let absent = absent.start.max(edit.start)..absent.end;
+    let read = read_range(&vfs, item, absent.clone()).await;
+    assert!(read.iter().all(|&b| b == 0), "missing Cues article");
 }
 
 #[tokio::test(flavor = "multi_thread")]

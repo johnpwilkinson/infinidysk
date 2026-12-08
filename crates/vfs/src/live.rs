@@ -22,6 +22,7 @@ pub(crate) type Reload = Arc<dyn Fn(ReadVersion) -> Loading + Send + Sync>;
 type Changed = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// The existing open options, reused when an item revision changes.
+#[derive(Clone)]
 pub(crate) struct Opened {
     pub db: Db,
     pub item: Item,

@@ -25,6 +25,8 @@ pub enum Reader {
     Parts(PartsReader),
     Crypt(Box<CryptReader>),
     Live(Box<crate::live::LiveReader>),
+    /// A reader with the file's stored track-filter patch applied.
+    Patched(Box<crate::patch::Patched>),
 }
 
 impl Reader {
@@ -266,7 +268,7 @@ impl Reader {
 
     pub(crate) fn with_access(self, access: Access) -> Self {
         match self {
-            Self::Memory(_) | Self::Live(_) => self,
+            Self::Memory(_) | Self::Live(_) | Self::Patched(_) => self,
             Self::Segments(r) => Self::Segments(r.with_access(access)),
             Self::Parts(mut r) => {
                 r.inner = r.inner.with_access(access);
@@ -283,7 +285,7 @@ impl Reader {
     #[must_use]
     pub(crate) fn with_gaps(self, gaps: Arc<Gaps>) -> Self {
         match self {
-            Self::Memory(_) | Self::Live(_) => self,
+            Self::Memory(_) | Self::Live(_) | Self::Patched(_) => self,
             Self::Segments(r) => Self::Segments(r.with_gaps(gaps)),
             Self::Parts(mut r) => {
                 r.inner = r.inner.with_gaps(gaps);
@@ -300,7 +302,7 @@ impl Reader {
     #[must_use]
     pub(crate) fn with_item(self, item: impl std::fmt::Display + Copy) -> Self {
         match self {
-            Self::Memory(_) | Self::Live(_) => self,
+            Self::Memory(_) | Self::Live(_) | Self::Patched(_) => self,
             Self::Segments(r) => Self::Segments(r.with_item(item)),
             Self::Parts(mut r) => {
                 r.inner = r.inner.with_item(item);
@@ -317,7 +319,7 @@ impl Reader {
     #[must_use]
     pub(crate) fn with_watch(self, watch: Arc<Watch>) -> Self {
         match self {
-            Self::Memory(_) | Self::Live(_) => self,
+            Self::Memory(_) | Self::Live(_) | Self::Patched(_) => self,
             Self::Segments(r) => Self::Segments(r.with_watch(watch)),
             Self::Parts(mut r) => {
                 r.inner = r.inner.with_watch(watch);
@@ -334,7 +336,7 @@ impl Reader {
     #[must_use]
     pub(crate) fn into_strict(self) -> Self {
         match self {
-            Self::Memory(_) | Self::Live(_) => self,
+            Self::Memory(_) | Self::Live(_) | Self::Patched(_) => self,
             Self::Segments(r) => Self::Segments(r.with_strict()),
             Self::Parts(mut r) => {
                 r.inner = r.inner.with_strict();
@@ -352,6 +354,7 @@ impl Reader {
         match self {
             Self::Memory(_) => {}
             Self::Live(r) => r.set_end(end),
+            Self::Patched(r) => r.set_end(end),
             Self::Segments(r) => r.set_end(end),
             Self::Parts(r) => r.set_end(end),
             Self::Crypt(r) => r.set_end(end),
@@ -371,6 +374,7 @@ impl AsyncRead for Reader {
             Self::Parts(r) => Pin::new(r).poll_read(cx, buf),
             Self::Crypt(r) => Pin::new(r).poll_read(cx, buf),
             Self::Live(r) => Pin::new(r).poll_read(cx, buf),
+            Self::Patched(r) => Pin::new(r).poll_read(cx, buf),
         }
     }
 }
@@ -383,6 +387,7 @@ impl AsyncSeek for Reader {
             Self::Parts(r) => Pin::new(r).start_seek(position),
             Self::Crypt(r) => Pin::new(r).start_seek(position),
             Self::Live(r) => Pin::new(r).start_seek(position),
+            Self::Patched(r) => Pin::new(r).start_seek(position),
         }
     }
 
@@ -393,6 +398,7 @@ impl AsyncSeek for Reader {
             Self::Parts(r) => Pin::new(r).poll_complete(cx),
             Self::Crypt(r) => Pin::new(r).poll_complete(cx),
             Self::Live(r) => Pin::new(r).poll_complete(cx),
+            Self::Patched(r) => Pin::new(r).poll_complete(cx),
         }
     }
 }

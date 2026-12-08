@@ -28,6 +28,7 @@ mod rclone_rc;
 mod release_notes;
 pub mod repair;
 pub mod sab;
+mod subtitles;
 mod ui;
 pub mod update;
 pub mod upgrade;

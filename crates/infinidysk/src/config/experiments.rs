@@ -15,8 +15,9 @@ pub(crate) const IDLE_MEMORY_TRIM: &str = "idle-memory-trim";
 pub(crate) const TRACK_FILTER: &str = "track-filter";
 pub(crate) const TRACK_FILTER_HIDE: &str = "track-filter-hide";
 pub(crate) const ENGLISH_SUBTITLES: &str = "english-subtitles";
+pub(crate) const ENGLISH_SUBTITLES_ON_REQUEST: &str = "english-subtitles-on-request";
 
-pub const EXPERIMENTS: [Experiment; 7] = [
+pub const EXPERIMENTS: [Experiment; 8] = [
     Experiment {
         name: IDLE_MEMORY_TRIM,
         title: "Release unused memory when idle",
@@ -52,6 +53,11 @@ pub const EXPERIMENTS: [Experiment; 7] = [
         title: "English subtitles as a separate file",
         description: "When an MKV is imported, reads only the blocks of its English text subtitle track, found through the file's index, and stores them as an SRT file. The SRT is listed beside the MKV as <name>.en.srt in /content and /completed-symlinks, so media servers can show it without reading the whole release. Imports take longer while the blocks are read. Files imported while this was off get no SRT.",
     },
+    Experiment {
+        name: ENGLISH_SUBTITLES_ON_REQUEST,
+        title: "English subtitles made on request",
+        description: "Needs \"English subtitles as a separate file\" on. Imports no longer read subtitle blocks, so they finish sooner. An MKV's SRT is made only when asked for through the API (POST /api/v1/files/{id}/subtitle), in the background, starting no new read while anything plays, and is then listed beside the MKV. SRTs already stored stay.",
+    },
 ];
 
 /// Keeps names from [`EXPERIMENTS`] once each; others (retired, or a typo) are dropped.
@@ -84,6 +90,27 @@ mod tests {
                 .experiments
                 .iter()
                 .any(|e| e == ENGLISH_SUBTITLES)
+        );
+    }
+
+    #[test]
+    fn english_subtitles_on_request_is_listed_and_off_by_default() {
+        let experiment = EXPERIMENTS
+            .iter()
+            .find(|e| e.name == ENGLISH_SUBTITLES_ON_REQUEST)
+            .expect("the experiment is listed");
+        assert_eq!(experiment.name, "english-subtitles-on-request");
+        assert_eq!(experiment.title, "English subtitles made on request");
+        assert!(
+            experiment
+                .description
+                .contains("POST /api/v1/files/{id}/subtitle")
+        );
+        assert!(
+            !crate::config::Settings::default()
+                .experiments
+                .iter()
+                .any(|e| e == ENGLISH_SUBTITLES_ON_REQUEST)
         );
     }
 }

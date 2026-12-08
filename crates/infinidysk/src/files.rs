@@ -615,16 +615,24 @@ pub async fn post_analyze(
             "only audio and video files can be analyzed".to_owned(),
         ));
     }
-    if matches!(
-        item.health_state,
-        HealthState::Repairing | HealthState::Hidden
-    ) {
-        return Err(Fail::Conflict("the file is being replaced".to_owned()));
+    if being_replaced(&item) {
+        return Err(Fail::Conflict(REPLACED.to_owned()));
     }
     if !admin.health.analyzes() {
         return Err(Fail::Unavailable("ffprobe is not installed".to_owned()));
     }
     request(admin.health.request_analysis(item.id).await, &item)
+}
+
+/// Why a file being replaced is refused work that reads it.
+pub(crate) const REPLACED: &str = "the file is being replaced";
+
+/// Whether `item` is being replaced: an Arr was asked for another copy, or it is hidden.
+pub(crate) const fn being_replaced(item: &Item) -> bool {
+    matches!(
+        item.health_state,
+        HealthState::Repairing | HealthState::Hidden
+    )
 }
 
 fn request(done: Result<bool, infinidysk_health::Error>, item: &Item) -> Result<StatusCode, Fail> {

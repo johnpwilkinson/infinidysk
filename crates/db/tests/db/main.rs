@@ -11,7 +11,8 @@ use infinidysk_db::{
     Recheck, Repair, Subtitle, SubtreeStats,
 };
 use items::{
-    listing_changes_follow_committed_writes, track_filter_blobs_live_and_die_with_their_item,
+    listing_changes_follow_committed_writes, subtitles_stored_after_the_import,
+    track_filter_blobs_live_and_die_with_their_item,
 };
 use maintenance::{adoption_during_cleanup_keeps_the_item, unlinked, unread_jobs};
 use media_probe::media_probes;
@@ -988,6 +989,7 @@ async fn exercise(db: &Db) {
     user_requests_for_files_that_need_action(db).await;
     listing_changes_follow_committed_writes(db).await;
     subtitles(db).await;
+    subtitles_stored_after_the_import(db).await;
 }
 
 /// A finished job's SRT is stored with its file, found by item, folder and id range, and

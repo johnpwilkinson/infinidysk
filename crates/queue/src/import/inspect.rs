@@ -964,7 +964,7 @@ mod tests {
     async fn a_cut_article_with_a_repair_is_read_through_the_repair() {
         use bytes::Bytes;
         use infinidysk_core::{ByteRange, FileMeta, FilePart, MultipartFile, Segment, Segments};
-        use infinidysk_nntp::{Body, RepairKey};
+        use infinidysk_nntp::{Body, RepairKey, Workload};
 
         use super::super::{CONCURRENCY, HEAD, Held, Volume};
 
@@ -1002,6 +1002,7 @@ mod tests {
             password: None,
             keys: Mutex::default(),
             waits: Mutex::default(),
+            workload: Workload::Queue,
         });
         job.bodies().entries.insert(
             "cut@loopback".into(),

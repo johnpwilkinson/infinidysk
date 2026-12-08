@@ -83,6 +83,8 @@ pub struct Admin {
     pub restart: Arc<AtomicBool>,
     /// `INFINIDYSK_API_DOCS`: serve the API browser at `/api/v1/docs`.
     pub api_docs: bool,
+    /// English SRTs made on request.
+    pub subtitles: Arc<crate::subtitles::Subtitles>,
 }
 
 #[derive(OpenApi)]
@@ -162,6 +164,8 @@ pub struct Admin {
         files::get_removal,
         files::delete_file,
         files::post_link,
+        crate::subtitles::get_subtitle,
+        crate::subtitles::post_subtitle,
         events::get_events,
         status::get_status,
         release_notes::get_release_notes,
@@ -375,6 +379,10 @@ pub fn router(admin: Arc<Admin>, auth: Arc<Auth>) -> Router {
         )
         .route("/api/v1/files/{id}/analyze", post(files::post_analyze))
         .route("/api/v1/files/{id}/nzb", get(files::get_nzb))
+        .route(
+            "/api/v1/files/{id}/subtitle",
+            get(crate::subtitles::get_subtitle).post(crate::subtitles::post_subtitle),
+        )
         .route("/api/v1/files/{id}/removal", get(files::get_removal))
         .route("/api/v1/files/{id}/reads", get(metrics::get_file_reads))
         .route("/api/v1/links", post(files::post_link))

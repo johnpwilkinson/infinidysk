@@ -41,6 +41,7 @@ use crate::config::{self, ConfigStore, Settings, Tuning};
 use crate::metrics::{Metrics, Sources};
 use crate::quota::Quotas;
 use crate::sab::{self, Sab};
+use crate::subtitles::{Modes, Subtitles};
 use crate::ui;
 
 const MB: u64 = 1_000_000;
@@ -712,6 +713,12 @@ pub async fn serve_with(
         cutover_error,
     );
     database.resume().await;
+    let subtitles = Arc::new(Subtitles::new(
+        db.clone(),
+        Arc::clone(&client),
+        Arc::new(playback(&vfs)),
+        Modes::of(infinidysk_core::experiment).on_request,
+    ));
     let admin = Arc::new(Admin {
         config: Arc::clone(&config),
         queue: Arc::clone(&queue),
@@ -741,6 +748,7 @@ pub async fn serve_with(
         cancel: cancel.clone(),
         restart: Arc::clone(&restart),
         api_docs: boot.api_docs,
+        subtitles,
     });
     let app = routes(sab, healthcheck, admin, auth, dav).await;
     // Before routing, so probe calls reach the SAB route.
@@ -1093,7 +1101,7 @@ fn build_vfs(
         // Fails only at shutdown, when nobody records damage anymore.
         let _ = fault_tx.send((id, version, index, fault));
     }));
-    let vfs = if infinidysk_core::experiment(config::ENGLISH_SUBTITLES) {
+    let vfs = if Modes::of(infinidysk_core::experiment).listed {
         vfs.with_subtitles()
     } else {
         vfs
@@ -1129,11 +1137,18 @@ fn start_worker(
     if infinidysk_core::experiment(config::TRACK_FILTER_HIDE) {
         queue.enable_track_filter_hiding();
     }
-    if infinidysk_core::experiment(config::ENGLISH_SUBTITLES) {
+    if Modes::of(infinidysk_core::experiment).at_import {
         queue.enable_subtitles();
     }
     let queue = Arc::clone(queue);
     tokio::spawn(async move { queue.run().await })
+}
+
+/// Whether a playback read is open: the gate health checks and SRTs made on request
+/// give way to. Analysis reads open no session, so they do not count.
+pub(crate) fn playback(vfs: &Arc<Vfs>) -> impl Fn() -> bool + Clone + Send + Sync + use<> {
+    let vfs = Arc::clone(vfs);
+    move || !vfs.sessions().open().is_empty()
 }
 
 /// Makes health checks give way to imports and streams. Also returns that test, whether
@@ -1149,10 +1164,7 @@ fn gate_health(
         let queue = Arc::clone(queue);
         move || !queue.active().is_empty()
     };
-    let streaming = {
-        let vfs = Arc::clone(vfs);
-        move || !vfs.sessions().open().is_empty()
-    };
+    let streaming = playback(vfs);
     let in_use = {
         let vfs = Arc::clone(vfs);
         move |id| vfs.sessions().open().iter().any(|s| s.item == id)

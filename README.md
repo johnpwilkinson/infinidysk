@@ -105,7 +105,7 @@ Next steps in the docs:
 - NZBs with plain files, multipart files and stored RAR4, RAR5 and 7z members, including encrypted members when the NZB name or metadata carries the password
 - Providers picked from a built-in catalog with backbones, priority levels, a download speed limit and per-provider quotas, optionally all through one SOCKS5 proxy
 - Health checks with media analysis, replacement through the Arr, and PAR2 repair as an experiment
-- English text subtitles of MKV files as a separate `.en.srt` file beside the video, as an experiment
+- English text subtitles of MKV files as a separate `.en.srt` file beside the video, made at import or on request, as experiments
 - Arr queue management, webhooks and a daily library reconciliation
 - SQLite and PostgreSQL, with a move from SQLite to PostgreSQL in the UI
 - Accounts, single sign-on (OIDC) and optional sign-in bypass for local networks
@@ -123,6 +123,8 @@ Compressed archives cannot be streamed. infinidysk detects them and fails the im
 ### English subtitles
 
 English subtitles as a separate file is an experiment: enable it in **Settings → Experiments**, then restart. When an MKV file is imported, infinidysk finds the English text subtitle track and reads only its own blocks, through the file's index, not the whole file. It stores them as an SRT file, listed as `<name>.en.srt` beside the MKV in `/content` and `/completed-symlinks`, so media servers can show the subtitles without reading the release. Imports take a little longer while the blocks are read. Files imported while the experiment was off get no SRT. Image subtitles, other languages and files whose index does not list every subtitle block get none, and the import goes on without it.
+
+With the second experiment, **English subtitles made on request**, also on, imports read no subtitle blocks. An MKV's SRT is made only when a client asks with `POST /api/v1/files/{id}/subtitle`, in the background, one at a time, starting no new read while anything plays; it is then listed beside the MKV. `GET /api/v1/files/{id}/subtitle` says whether the SRT is stored, being made, refused (with the reason) or not asked for. SRTs already stored stay. Requests are kept in memory only, so after a restart one that was waiting or being made reads as not asked for: ask again.
 
 ### PAR2 repair
 

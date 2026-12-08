@@ -582,6 +582,7 @@ async fn omitted_import_checks_and_member_reads_keep_distinct_posted_identities(
         password: None,
         keys: Mutex::default(),
         waits: Mutex::default(),
+        workload: Workload::Queue,
     });
     job.bodies()
         .entries
@@ -971,6 +972,7 @@ async fn key_derivations_wait_for_a_free_slot() {
         keys: Mutex::default(),
         waits: Mutex::default(),
         inspection: None,
+        workload: Workload::Queue,
     });
     let kdf = Kdf::SevenZip {
         salt: Vec::new(),
@@ -1015,6 +1017,7 @@ async fn a_dropped_key_derivation_frees_its_slot() {
         keys: Mutex::default(),
         waits: Mutex::default(),
         inspection: None,
+        workload: Workload::Queue,
     });
     // 2^24 rounds over a long password take minutes when nothing stops them.
     let kdf = Kdf::SevenZip {

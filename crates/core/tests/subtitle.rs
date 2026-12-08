@@ -110,6 +110,17 @@ fn english_is_eng_or_en_in_any_case() {
 }
 
 #[test]
+fn an_en_us_track_gets_its_srt() {
+    chooses(
+        &MkvSpec::text_subtitles(vec![
+            SubtitleSpec::new(Some("ger"), Some("de-DE"), false),
+            SubtitleSpec::new(None, Some("en-US"), false),
+        ]),
+        4,
+    );
+}
+
+#[test]
 fn of_two_english_tracks_the_unforced_one_is_read() {
     chooses(
         &MkvSpec::text_subtitles(vec![

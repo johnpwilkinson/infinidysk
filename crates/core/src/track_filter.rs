@@ -38,7 +38,8 @@ const SIMPLE_BLOCK: u32 = 0xA3;
 const BLOCK_GROUP: u32 = 0xA0;
 const BLOCK: u32 = 0xA1;
 const CUE_TRACK_POSITIONS: u32 = 0xB7;
-const VOID: u8 = 0xEC;
+/// The ID of an EBML Void element, which a hidden block's ID becomes.
+pub const VOID: u8 = 0xEC;
 
 /// What a patch does to a file's subtitle tracks.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

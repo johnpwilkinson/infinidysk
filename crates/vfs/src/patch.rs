@@ -12,7 +12,6 @@
 //!   header, places the block from it, finds a block of the hidden track there, and the
 //!   main read holds the ID byte the side read saw.
 
-use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io::{self, SeekFrom};
@@ -22,7 +21,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
 use infinidysk_core::FileMeta;
-use infinidysk_core::track_filter::{BLOCK_PROBE, CLUSTER_PROBE, HiddenBlock, Patch};
+use infinidysk_core::track_filter::{BLOCK_PROBE, CLUSTER_PROBE, HiddenBlock, Patch, VOID};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, ReadBuf};
 
 use crate::{Error, Reader};
@@ -31,7 +30,6 @@ use crate::{Error, Reader};
 pub(crate) type Build = Arc<dyn Fn() -> Result<Reader, Error> + Send + Sync>;
 type Checking = Pin<Box<dyn Future<Output = (Box<Checks>, Vec<u8>)> + Send>>;
 
-const VOID: u8 = 0xEC;
 /// A listed block's ID sits after its Cluster's header: a 4-byte ID and a 1- to 8-byte
 /// size.
 const ID_AFTER: Range<u64> = 5..13;
@@ -65,17 +63,16 @@ enum Side {
 /// What a handle learned from its side reader.
 struct Checks {
     build: Build,
-    meta: Arc<FileMeta>,
     /// Built on the first read that needs it; dropped after a failed read.
     reader: Option<Reader>,
     /// The side reader could not be built; nothing is checked again.
     broken: bool,
-    /// Segment starts in file offsets, worked out on first use.
-    starts: OnceCell<Option<Vec<u64>>>,
+    /// Segment starts in file offsets; `None` when edits are checked per read window.
+    starts: Option<Vec<u64>>,
     /// The bytes read at each Cluster's start, up to [`CLUSTER_PROBE`].
     clusters: HashMap<u64, Vec<u8>>,
-    /// Each listed block's decision, by index.
-    blocks: HashMap<usize, Decision>,
+    /// Each listed block's decision, by its index in the patch.
+    blocks: Vec<Option<Decision>>,
     /// Whether the provider has each segment, by its start.
     present: HashMap<u64, bool>,
 }
@@ -89,7 +86,7 @@ enum Decision {
 }
 
 impl Patched {
-    pub(crate) fn new(inner: Reader, patch: Arc<Patch>, meta: Arc<FileMeta>, build: Build) -> Self {
+    pub(crate) fn new(inner: Reader, patch: Arc<Patch>, meta: &FileMeta, build: Build) -> Self {
         let mut bases: Vec<(u64, usize)> = patch
             .blocks
             .iter()
@@ -97,6 +94,7 @@ impl Patched {
             .filter_map(|(i, b)| Some((b.cluster_at.checked_add(b.relative)?, i)))
             .collect();
         bases.sort_unstable();
+        let blocks = vec![None; patch.blocks.len()];
         Self {
             inner,
             size: meta.size(),
@@ -107,12 +105,11 @@ impl Patched {
             scratch: Vec::new(),
             side: Side::Idle(Box::new(Checks {
                 build,
-                meta,
                 reader: None,
                 broken: false,
-                starts: OnceCell::new(),
+                starts: segment_starts(meta),
                 clusters: HashMap::new(),
-                blocks: HashMap::new(),
+                blocks,
                 present: HashMap::new(),
             })),
             seeking: None,
@@ -143,10 +140,10 @@ impl Patched {
         touches_edit(&self.patch, window)
             || self
                 .candidates(window)
-                .any(|i| match checks.blocks.get(&i) {
+                .any(|i| match checks.blocks.get(i).copied().flatten() {
                     None => true,
                     Some(Decision::Keep) => false,
-                    Some(Decision::Void { at, .. }) => window.contains(at),
+                    Some(Decision::Void { at, .. }) => window.contains(&at),
                 })
     }
 
@@ -184,15 +181,22 @@ impl Patched {
         if self.seeking.is_none() {
             return Poll::Ready(Ok(()));
         }
+        ready!(self.poll_checking(cx));
+        self.recycle();
+        self.pos = ready!(Pin::new(&mut self.inner).poll_complete(cx))?;
+        self.seeking = None;
+        Poll::Ready(Ok(()))
+    }
+
+    /// Lets an in-flight side check end, taking back its checks and the window it
+    /// settled as the staged bytes.
+    fn poll_checking(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         if let Side::Busy(checking) = &mut self.side {
             let (checks, bytes) = ready!(checking.as_mut().poll(cx));
             self.side = Side::Idle(checks);
             self.staged = bytes;
         }
-        self.recycle();
-        self.pos = ready!(Pin::new(&mut self.inner).poll_complete(cx))?;
-        self.seeking = None;
-        Poll::Ready(Ok(()))
+        Poll::Ready(())
     }
 
     fn read_into(&mut self, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
@@ -201,10 +205,8 @@ impl Patched {
             if self.hand_out(buf) {
                 return Poll::Ready(Ok(()));
             }
-            if let Side::Busy(checking) = &mut self.side {
-                let (checks, bytes) = ready!(checking.as_mut().poll(cx));
-                self.side = Side::Idle(checks);
-                self.staged = bytes;
+            if matches!(self.side, Side::Busy(_)) {
+                ready!(self.poll_checking(cx));
                 continue;
             }
             let end = self
@@ -271,11 +273,7 @@ impl Checks {
     ) -> (Box<Self>, Vec<u8>) {
         let window = at..at + bytes.len() as u64;
         if touches_edit(&patch, &window) {
-            let starts = self
-                .starts
-                .get_or_init(|| segment_starts(&self.meta))
-                .as_deref();
-            match starts.map(|starts| pieces(starts, &window)) {
+            match self.starts.as_deref().map(|starts| pieces(starts, &window)) {
                 Some(pieces) => {
                     for (start, piece) in pieces {
                         if !touches_edit(&patch, &piece) {
@@ -301,14 +299,15 @@ impl Checks {
             }
         }
         for index in blocks {
-            let decision = if let Some(&decision) = self.blocks.get(&index) {
+            let (Some(&known), Some(block)) = (self.blocks.get(index), patch.blocks.get(index))
+            else {
+                continue;
+            };
+            let decision = if let Some(decision) = known {
                 decision
             } else {
-                let Some(block) = patch.blocks.get(index) else {
-                    continue;
-                };
                 let decision = self.decide(block, size).await;
-                self.blocks.insert(index, decision);
+                self.blocks[index] = Some(decision);
                 decision
             };
             if let Decision::Void { at: id_at, id } = decision
@@ -417,41 +416,30 @@ fn slice_of<'a>(bytes: &'a mut [u8], at: u64, piece: &Range<u64>) -> Option<&'a 
 /// Where each segment starts, in file offsets; `None` when segments do not map to file
 /// offsets one to one (encrypted members) or their sizes are guesses (untrusted).
 fn segment_starts(meta: &FileMeta) -> Option<Vec<u64>> {
-    if !meta.segment_lists().iter().all(|s| s.sizes_trusted) {
+    match meta {
+        FileMeta::Multipart(file) if file.crypt.is_some() => return None,
+        FileMeta::Sliced(_) => return None,
+        FileMeta::Nzb(_) | FileMeta::Multipart(_) => {}
+    }
+    let runs = meta.runs();
+    if !runs.iter().all(|run| run.segments.sizes_trusted) {
         return None;
     }
-    match meta {
-        FileMeta::Nzb(file) => {
-            let mut starts = Vec::with_capacity(file.segments.items.len());
-            let mut at = 0u64;
-            for segment in &file.segments.items {
-                if segment.size > 0 {
-                    starts.push(at);
-                }
-                at = at.checked_add(u64::from(segment.size))?;
+    let mut starts = Vec::new();
+    let mut file_at = 0u64;
+    for run in runs {
+        let mut volume_at = run.offset;
+        for segment in &run.segments.items {
+            let end = volume_at.checked_add(u64::from(segment.size))?;
+            let (from, to) = (volume_at.max(run.data.start), end.min(run.data.end));
+            if from < to {
+                starts.push(file_at.checked_add(from - run.data.start)?);
             }
-            Some(starts)
+            volume_at = end;
         }
-        FileMeta::Multipart(file) if file.crypt.is_none() => {
-            let mut starts = Vec::new();
-            let mut file_at = 0u64;
-            for part in &file.parts {
-                let data = part.data.start..part.data.end;
-                let mut volume_at = part.offset;
-                for segment in &part.segments.items {
-                    let end = volume_at.checked_add(u64::from(segment.size))?;
-                    let (from, to) = (volume_at.max(data.start), end.min(data.end));
-                    if from < to {
-                        starts.push(file_at.checked_add(from - data.start)?);
-                    }
-                    volume_at = end;
-                }
-                file_at = file_at.checked_add(data.end.saturating_sub(data.start))?;
-            }
-            Some(starts)
-        }
-        FileMeta::Multipart(_) | FileMeta::Sliced(_) => None,
+        file_at = file_at.checked_add(run.data.end.saturating_sub(run.data.start))?;
     }
+    Some(starts)
 }
 
 /// `window` cut at the segment `starts`: each piece with the start of its segment.
@@ -598,14 +586,14 @@ mod tests {
     }
 
     fn patched(patch: Patch, len: usize) -> Patched {
-        let meta = Arc::new(FileMeta::Nzb(NzbFile {
+        let meta = FileMeta::Nzb(NzbFile {
             segments: segments(&[u32::try_from(len).unwrap()]),
             proof: None,
-        }));
+        });
         Patched::new(
             reader(vec![0; len]),
             Arc::new(patch),
-            meta,
+            &meta,
             Arc::new(|| Err(Error::Corrupt("no side reader in this test"))),
         )
     }
@@ -661,10 +649,10 @@ mod tests {
         let mut p = Patched::new(
             reader(source.clone()),
             Arc::new(patch),
-            Arc::new(FileMeta::Nzb(NzbFile {
+            &FileMeta::Nzb(NzbFile {
                 segments: segments(&[200]),
                 proof: None,
-            })),
+            }),
             Arc::new(move || Ok(reader(side.clone()))),
         );
         for (at, n) in [(0, 20), (12, 2), (5, 7), (100, 50), (14, 3), (0, 200)] {

@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use infinidysk_core::track_filter::Outcome;
+use infinidysk_core::track_filter::{Outcome, Patch};
 use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, blob};
 use infinidysk_db::{Db, HealthState, Item, QueueEntry};
 use infinidysk_nntp::Client;
@@ -646,8 +646,9 @@ impl Vfs {
                     self.sessions
                         .start(item.id, item.path.clone(), item.size.unwrap_or(0), origin);
                 let side = self
-                    .track_filter
-                    .then(|| (self.analysis(current.clone()), version.clone()));
+                    .stored_patch(item.id)
+                    .await?
+                    .map(|patch| (patch, self.analysis(current.clone()), version.clone()));
                 let reader = live::Opened {
                     db: self.db.clone(),
                     item: current,
@@ -665,9 +666,8 @@ impl Vfs {
                 }
                 .reader(&meta, source, version)?;
                 let reader = match side {
-                    Some((side, version)) => {
-                        self.patched(reader, item.id, side, meta, source, version)
-                            .await?
+                    Some((patch, side, version)) => {
+                        patched(reader, patch, side, &meta, source, version)
                     }
                     None => reader,
                 };
@@ -687,14 +687,13 @@ impl Vfs {
             version,
             _lease,
         } = self.opening(item).await?;
-        let id = item.id;
+        let patch = self.stored_patch(item.id).await?;
         let opened = self.analysis(item);
-        if !self.track_filter {
+        let Some(patch) = patch else {
             return analysis_reader(opened, &meta, source, version);
-        }
+        };
         let reader = analysis_reader(opened.clone(), &meta, source, version.clone())?;
-        self.patched(reader, id, opened, meta, source, version)
-            .await
+        Ok(patched(reader, patch, opened, &meta, source, version))
     }
 
     /// The options of an analysis reader: shared cache, minimum read window, no session,
@@ -714,44 +713,29 @@ impl Vfs {
         }
     }
 
-    /// `reader` with the item's stored track-filter patch applied; `reader` itself when
-    /// none is stored. `side` opens the strict reader that checks provider bytes.
-    async fn patched(
-        &self,
-        reader: Reader,
-        item: ItemId,
-        side: live::Opened,
-        meta: Arc<FileMeta>,
-        source: Option<(BlobId, i64)>,
-        version: Option<ReadVersion>,
-    ) -> Result<Reader, Error> {
+    /// The item's stored track-filter patch to serve: `None` with the switch off, when
+    /// none is stored, or when the stored one is unreadable.
+    async fn stored_patch(&self, item: ItemId) -> Result<Option<Patch>, Error> {
+        if !self.track_filter {
+            return Ok(None);
+        }
         // ponytail: one query and one decode per open, a few MB at most for a large Cues;
         // cache decoded patches beside `metas` if range requests make opens frequent.
         let Some(raw) = self.db.track_filter(item).await? else {
-            return Ok(reader);
+            return Ok(None);
         };
-        let patch = match blob::decode_track_filter(&raw) {
-            Ok(Outcome::Patch(patch)) => patch,
-            Ok(Outcome::NoPatch { .. }) => return Ok(reader),
+        match blob::decode_track_filter(&raw) {
+            Ok(Outcome::Patch(patch)) => Ok(Some(patch)),
+            Ok(Outcome::NoPatch { .. }) => Ok(None),
             Err(error) => {
                 tracing::warn!(
                     item = %item,
                     reason = %error,
                     "the stored track-filter patch is unreadable; serving the file unchanged"
                 );
-                return Ok(reader);
+                Ok(None)
             }
-        };
-        let build: patch::Build = {
-            let meta = Arc::clone(&meta);
-            Arc::new(move || analysis_reader(side.clone(), &meta, source, version.clone()))
-        };
-        Ok(Reader::Patched(Box::new(patch::Patched::new(
-            reader,
-            Arc::new(patch),
-            meta,
-            build,
-        ))))
+        }
     }
 
     async fn opening(&self, item: &Item) -> Result<Opening, Error> {
@@ -867,6 +851,28 @@ impl Vfs {
 
 /// An analysis reader from `opened`: one that follows repair publications waits for an
 /// active one to end, since it holds no read lease.
+/// `reader` with `patch` applied; `side` opens the strict reader that checks provider
+/// bytes.
+fn patched(
+    reader: Reader,
+    patch: Patch,
+    side: live::Opened,
+    meta: &Arc<FileMeta>,
+    source: Option<(BlobId, i64)>,
+    version: Option<ReadVersion>,
+) -> Reader {
+    let build: patch::Build = {
+        let meta = Arc::clone(meta);
+        Arc::new(move || analysis_reader(side.clone(), &meta, source, version.clone()))
+    };
+    Reader::Patched(Box::new(patch::Patched::new(
+        reader,
+        Arc::new(patch),
+        meta,
+        build,
+    )))
+}
+
 fn analysis_reader(
     opened: live::Opened,
     meta: &Arc<FileMeta>,

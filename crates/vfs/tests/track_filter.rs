@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use infinidysk_core::mkv::{Mkv, Reader as MkvReader, Step, TrackKind};
-use infinidysk_core::track_filter::{HiddenBlock, Mode, Outcome, Patch, work_out};
+use infinidysk_core::track_filter::{HiddenBlock, Mode, Outcome, Patch, VOID, work_out};
 use infinidysk_core::{
     BlobId, FileMeta, ItemId, ItemKind, JobId, NzbFile, Segment, Segments, blob,
 };
@@ -23,7 +23,6 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 /// Small articles, so the head, the Clusters and the Cues lie in different articles.
 const ARTICLE: usize = 4000;
-const VOID: u8 = 0xEC;
 const CLUSTER: u32 = 0x1F43_B675;
 const SIMPLE_BLOCK: u32 = 0xA3;
 const BLOCK_GROUP: u32 = 0xA0;

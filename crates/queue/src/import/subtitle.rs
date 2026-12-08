@@ -69,7 +69,11 @@ pub async fn on_request(
     job.workload = Workload::Health;
     let job = Arc::new(job);
     let volume = Arc::new(Volume::of(file.to_owned(), meta));
-    let (srt, read_bytes, rounds) = read(&job, &volume, &Arc::default(), Some(&playing)).await?;
+    // At import the subtitle step finds the file's first article held, as the import read
+    // it, and the reader comes back to the head after the index; hold it here too, until
+    // the job goes, so it is fetched once.
+    let head: Arc<HashSet<String>> = Arc::new(volume.segment_ids(0..1).into_iter().collect());
+    let (srt, read_bytes, rounds) = read(&job, &volume, &head, Some(&playing)).await?;
     Ok(OnRequest {
         srt,
         read_bytes,

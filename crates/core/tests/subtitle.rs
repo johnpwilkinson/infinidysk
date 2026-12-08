@@ -87,7 +87,7 @@ fn the_english_track_among_others_becomes_the_srt() {
 }
 
 #[test]
-fn english_is_eng_or_en_in_any_case() {
+fn english_is_eng_or_an_en_tag_in_any_case() {
     chooses(
         &MkvSpec::text_subtitles(vec![
             SubtitleSpec::new(Some("ger"), None, false),
@@ -102,9 +102,13 @@ fn english_is_eng_or_en_in_any_case() {
         ]),
         3,
     );
-    // `en-GB` is not one of the two.
+    // A regional tag is English by its primary subtag; `enm` (Middle English) is not.
+    chooses(
+        &MkvSpec::text_subtitles(vec![SubtitleSpec::new(Some("ger"), Some("en-GB"), false)]),
+        3,
+    );
     refuses(
-        &MkvSpec::text_subtitles(vec![SubtitleSpec::new(Some("eng"), Some("en-GB"), false)]),
+        &MkvSpec::text_subtitles(vec![SubtitleSpec::new(Some("eng"), Some("enm"), false)]),
         &NoSrt::NoEnglishText,
     );
 }

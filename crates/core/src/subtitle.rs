@@ -88,7 +88,7 @@ pub enum NoSrt {
     NotMatroska(&'static str),
     #[error("the Matroska file could not be read: {0}")]
     Unreadable(mkv::Error),
-    #[error("no English text subtitle track (S_TEXT/UTF8, language eng or en)")]
+    #[error("no English text subtitle track (S_TEXT/UTF8, language eng or en, en-US and the like)")]
     NoEnglishText,
     #[error("two TrackEntries share track number {track}, so its blocks cannot be told apart")]
     DuplicateTrackNumber { track: u64 },
@@ -577,11 +577,14 @@ fn clean(frame: &[u8]) -> String {
         .join("\n")
 }
 
-/// Whether `track` is an English text subtitle track.
+/// Whether `track` is an English text subtitle track: its language (`LanguageBCP47`
+/// when present, else `Language`) is `eng`, or a BCP 47 tag whose primary subtag is
+/// `en` (`en`, `en-US`, `en-GB`).
 fn english_text(track: &Track) -> bool {
+    let primary = track.language.split('-').next().unwrap_or_default();
     track.kind == TrackKind::Subtitle
         && track.codec == TEXT_CODEC
-        && (track.language.eq_ignore_ascii_case("eng") || track.language.eq_ignore_ascii_case("en"))
+        && (track.language.eq_ignore_ascii_case("eng") || primary.eq_ignore_ascii_case("en"))
 }
 
 /// What a `TrackEntry` says beyond [`Track`].

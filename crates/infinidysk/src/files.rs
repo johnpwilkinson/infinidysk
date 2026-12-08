@@ -7,6 +7,7 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use infinidysk_core::subtitle::SRT_SUFFIX;
 use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, blob, media, name::fold};
 use infinidysk_db::{
     FileQuery, FileRow, FileSort, HealthState, HistoryEntry, Item, JobStatus, ProbeOutcome,
@@ -195,7 +196,8 @@ fn node_entry(node: &Node, parent: &str) -> FileEntry {
         Node::Item(item) | Node::IdFile(item) | Node::Links(Some(item)) => {
             item_entry(item, path, kind)
         }
-        Node::Link { item, target } => FileEntry {
+        // An SRT's link carries its video's item, which is not the SRT's to act on.
+        Node::Link { item, target } if !target.ends_with(SRT_SUFFIX) => FileEntry {
             target: Some(target.clone()),
             ..item_entry(item, path, kind)
         },
@@ -212,7 +214,10 @@ fn node_entry(node: &Node, parent: &str) -> FileEntry {
             health: None,
             last_check: None,
             next_check: None,
-            target: None,
+            target: match node {
+                Node::Link { target, .. } => Some(target.clone()),
+                _ => None,
+            },
             encrypted: false,
         },
     }

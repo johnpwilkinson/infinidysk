@@ -1,12 +1,14 @@
 //! A deterministic Matroska file laid out the way mkvmerge writes one: EBML header,
 //! Segment, `SeekHead`, Void, Info, Tracks, Clusters, Cues, Tags. One video track, one
-//! audio track and any number of `SubRip` subtitle tracks. Block payloads are seeded
-//! bytes, not media: the file is for reading its structure, not for playing.
+//! audio track and any number of subtitle tracks (`SubRip` unless a track says otherwise).
+//! Block payloads are seeded bytes, or made-up text lines for subtitles when asked, not
+//! media: the file is for reading its structure, not for playing.
 //!
 //! [`GeneratedMkv`] records every track and block written, so tests can compare a
 //! reader's view of the file with what is really in it.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::ops::Range;
 
 const EBML: u32 = 0x1A45_DFA3;
@@ -35,6 +37,11 @@ const TRACK_UID: u32 = 0x73C5;
 const TRACK_TYPE: u32 = 0x83;
 const FLAG_DEFAULT: u32 = 0x88;
 const FLAG_FORCED: u32 = 0x55AA;
+const FLAG_HEARING_IMPAIRED: u32 = 0x55AB;
+const CONTENT_ENCODINGS: u32 = 0x6D80;
+const CONTENT_ENCODING: u32 = 0x6240;
+const CONTENT_COMPRESSION: u32 = 0x5034;
+const CONTENT_COMP_ALGO: u32 = 0x4254;
 const FLAG_LACING: u32 = 0x9C;
 const DEFAULT_DURATION: u32 = 0x23_E383;
 const CODEC_ID: u32 = 0x86;
@@ -75,11 +82,12 @@ pub const TRACK_VIDEO: u64 = 1;
 pub const TRACK_AUDIO: u64 = 2;
 pub const TRACK_SUBTITLE: u64 = 17;
 
-/// Length of every Cluster header: a 4-byte ID and an 8-byte size.
+/// Length of every Cluster header unless [`MkvSpec::cluster_size_widths`] says otherwise:
+/// a 4-byte ID and an 8-byte size.
 pub const CLUSTER_HEADER: u64 = 12;
 
 const APP: &str = "infinidysk-testkit";
-/// Milliseconds per Cluster (`TimestampScale` is 1 ms).
+/// Milliseconds per Cluster.
 const CLUSTER_MS: u64 = 2000;
 /// Video frames and audio blocks per Cluster, one every 200 ms.
 const FRAMES_PER_CLUSTER: u64 = 10;
@@ -96,7 +104,22 @@ pub struct MkvSpec {
     pub cue_subtitles: bool,
     /// Write mkvmerge's statistics tags (`NUMBER_OF_FRAMES` and the rest) in Tags.
     pub statistics: bool,
+    /// Subtitle payloads are made-up UTF-8 text lines, some of two lines, instead of
+    /// seeded bytes.
+    pub text_subtitles: bool,
+    /// Indexes of clusters whose subtitle blocks the Cues leave out; Tags still count them.
+    pub uncued_subtitle_clusters: Vec<usize>,
+    /// `TimestampScale` in ns; [`DEFAULT_TIMESTAMP_SCALE`] (1 ms) unless set. Cluster and
+    /// block times and durations are written in its units, rounded down. A Cluster's 2 s
+    /// must fit a block's i16 time: at least 61,036 ns.
+    pub timestamp_scale: u64,
+    /// Byte widths of the Cluster sizes, used in turn from the first Cluster: 1, 2, 4 or
+    /// 8. A width too small for a Cluster gives it 8, as does an empty list.
+    pub cluster_size_widths: Vec<usize>,
 }
+
+/// mkvmerge's `TimestampScale`: 1 ms.
+pub const DEFAULT_TIMESTAMP_SCALE: u64 = 1_000_000;
 
 /// One subtitle track. `None` leaves that language element out.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,7 +129,16 @@ pub struct SubtitleSpec {
     /// `LanguageBCP47`, e.g. `en`.
     pub bcp47: Option<String>,
     pub forced: bool,
+    /// `CodecID`, `S_TEXT/UTF8` unless set.
+    pub codec: String,
+    /// Writes `FlagHearingImpaired` = 1.
+    pub hearing_impaired: bool,
+    /// Writes `ContentEncodings`: one zlib `ContentCompression`. The blocks stay plain.
+    pub encoded: bool,
 }
+
+/// The codec every subtitle track gets unless [`SubtitleSpec::codec`] says otherwise.
+const SUBRIP: &str = "S_TEXT/UTF8";
 
 impl SubtitleSpec {
     #[must_use]
@@ -115,7 +147,31 @@ impl SubtitleSpec {
             language: language.map(str::to_owned),
             bcp47: bcp47.map(str::to_owned),
             forced,
+            codec: SUBRIP.to_owned(),
+            hearing_impaired: false,
+            encoded: false,
         }
+    }
+
+    /// The track's `CodecID`, e.g. `S_HDMV/PGS`.
+    #[must_use]
+    pub fn codec(mut self, codec: &str) -> Self {
+        codec.clone_into(&mut self.codec);
+        self
+    }
+
+    /// Marks the track as for the hearing impaired.
+    #[must_use]
+    pub const fn hearing_impaired(mut self) -> Self {
+        self.hearing_impaired = true;
+        self
+    }
+
+    /// Gives the track's `TrackEntry` a `ContentEncodings` with one zlib compression.
+    #[must_use]
+    pub const fn encoded(mut self) -> Self {
+        self.encoded = true;
+        self
     }
 }
 
@@ -156,6 +212,18 @@ const OTHER_LANGUAGES: &[(&str, &str)] = &[
 ];
 
 impl MkvSpec {
+    /// The SRT tests' file: `subtitles` as text tracks over 30 clusters, seed 1025, every
+    /// subtitle block cued, statistics tags written.
+    #[must_use]
+    pub fn text_subtitles(subtitles: Vec<SubtitleSpec>) -> Self {
+        Self {
+            clusters: 30,
+            subtitles,
+            text_subtitles: true,
+            ..Self::many_subtitles(0, 1025)
+        }
+    }
+
     /// `count` subtitle tracks over 6 clusters, every subtitle block cued, statistics
     /// tags written: English first, then a forced English track, then other languages.
     /// Every track carries both language elements, as mkvmerge writes them.
@@ -177,6 +245,10 @@ impl MkvSpec {
             subtitles,
             cue_subtitles: true,
             statistics: true,
+            text_subtitles: false,
+            uncued_subtitle_clusters: Vec::new(),
+            timestamp_scale: DEFAULT_TIMESTAMP_SCALE,
+            cluster_size_widths: Vec::new(),
         }
     }
 
@@ -191,16 +263,21 @@ impl MkvSpec {
         let info = master(
             INFO,
             &[
-                uint(TIMESTAMP_SCALE, 1_000_000),
+                uint(TIMESTAMP_SCALE, self.timestamp_scale),
                 string(MUXING_APP, APP),
                 string(WRITING_APP, APP),
                 float(
                     DURATION,
-                    f64::from(u32::try_from(clusters as u64 * CLUSTER_MS).unwrap_or(u32::MAX)),
+                    f64::from(
+                        u32::try_from(self.units(clusters as u64 * CLUSTER_MS)).unwrap_or(u32::MAX),
+                    ),
                 ),
             ],
         );
-        let entries: Vec<Vec<u8>> = tracks.iter().map(track_entry).collect();
+        let entries: Vec<Vec<u8>> = tracks
+            .iter()
+            .map(|track| track_entry(track, self.encoded(track.number)))
+            .collect();
         let tracks_element = master(TRACKS, &entries);
         let void = element(VOID, &[0; 64]);
 
@@ -230,12 +307,14 @@ impl MkvSpec {
         let mut frame_bytes: BTreeMap<u64, u64> = BTreeMap::new();
         for index in 0..clusters {
             let cluster_at = clusters_at + cluster_bytes.len() as u64;
-            let (cluster, written) = self.cluster(index as u64, &tracks, &mut rng);
+            let (cluster, header, written) = self.cluster(index as u64, &tracks, &mut rng);
             for block in written {
                 *frame_bytes.entry(block.record.track).or_default() += block.payload;
                 let mut record = block.record;
                 record.cluster_at = segment_data + cluster_at;
-                record.at = record.cluster_at + CLUSTER_HEADER + record.relative;
+                record.at = record.cluster_at + header + record.relative;
+                record.payload_start += record.at;
+                record.payload_end += record.at;
                 blocks.push(record);
             }
             cluster_bytes.extend_from_slice(&cluster);
@@ -286,6 +365,7 @@ impl MkvSpec {
             head: 0..first_cluster,
             clusters: first_cluster..cues_start,
             cues: cues_start..cues_end,
+            timestamp_scale: self.timestamp_scale,
         }
     }
 
@@ -299,6 +379,7 @@ impl MkvSpec {
                 language: None,
                 bcp47: None,
                 forced: false,
+                hearing_impaired: false,
                 default: true,
                 frames: 0,
                 entry: 0..0,
@@ -311,6 +392,7 @@ impl MkvSpec {
                 language: Some("eng".to_owned()),
                 bcp47: Some("en".to_owned()),
                 forced: false,
+                hearing_impaired: false,
                 default: true,
                 frames: 0,
                 entry: 0..0,
@@ -321,10 +403,11 @@ impl MkvSpec {
                 number: index as u64 + 3,
                 uid: 0,
                 track_type: TRACK_SUBTITLE,
-                codec: "S_TEXT/UTF8".to_owned(),
+                codec: subtitle.codec.clone(),
                 language: subtitle.language.clone(),
                 bcp47: subtitle.bcp47.clone(),
                 forced: subtitle.forced,
+                hearing_impaired: subtitle.hearing_impaired,
                 default: index == 0,
                 frames: 0,
                 entry: 0..0,
@@ -342,13 +425,29 @@ impl MkvSpec {
         tracks
     }
 
-    /// One Cluster element, and the blocks in it with their offsets from its data start.
+    /// Whether track `number`'s entry gets a `ContentEncodings`: subtitle tracks are
+    /// numbered from 3 in [`Self::subtitles`] order.
+    fn encoded(&self, number: u64) -> bool {
+        number
+            .checked_sub(3)
+            .and_then(|i| usize::try_from(i).ok())
+            .and_then(|i| self.subtitles.get(i))
+            .is_some_and(|subtitle| subtitle.encoded)
+    }
+
+    /// `ms` in timestamp units, rounded down.
+    fn units(&self, ms: u64) -> u64 {
+        ms * DEFAULT_TIMESTAMP_SCALE / self.timestamp_scale.max(1)
+    }
+
+    /// One Cluster element, its header length, and the blocks in it with their offsets
+    /// from its data start.
     fn cluster(
         &self,
         index: u64,
         tracks: &[TrackRecord],
         rng: &mut SplitMix64,
-    ) -> (Vec<u8>, Vec<Written>) {
+    ) -> (Vec<u8>, u64, Vec<Written>) {
         // (time in the cluster, track, keyframe, subtitle duration)
         let mut events: Vec<(u64, u64, bool, Option<u64>)> = Vec::new();
         for frame in 0..FRAMES_PER_CLUSTER {
@@ -363,31 +462,53 @@ impl MkvSpec {
         }
         events.sort_by_key(|&(time, track, ..)| (time, track));
 
-        let timestamp = index * CLUSTER_MS;
+        let timestamp = self.units(index * CLUSTER_MS);
         let mut body = uint(TIMESTAMP, timestamp);
         let mut written = Vec::new();
+        let uncued = self
+            .uncued_subtitle_clusters
+            .iter()
+            .any(|&i| i as u64 == index);
         for (time, track, keyframe, duration) in events {
+            let time = self.units(index * CLUSTER_MS + time) - timestamp;
+            let duration = duration.map(|ms| self.units(ms));
             let len = match track {
                 1 => 100 + rng.below(200),
                 2 => 50 + rng.below(50),
                 _ => 10 + rng.below(40),
             };
-            let payload = rng.bytes(len);
+            let payload = if duration.is_some() && self.text_subtitles {
+                text(rng)
+            } else {
+                rng.bytes(len)
+            };
             let relative = body.len() as u64;
-            let cued = (track == 1 && keyframe) || (duration.is_some() && self.cue_subtitles);
-            match duration {
+            let cued =
+                (track == 1 && keyframe) || (duration.is_some() && self.cue_subtitles && !uncued);
+            let (bytes, after) = match duration {
                 None => {
                     let flags = if keyframe { 0x80 } else { 0x00 };
-                    body.extend(element(SIMPLE_BLOCK, &block(track, time, flags, &payload)));
+                    (
+                        element(SIMPLE_BLOCK, &block(track, time, flags, &payload)),
+                        0,
+                    )
                 }
-                Some(duration) => body.extend(master(
-                    BLOCK_GROUP,
-                    &[
-                        element(BLOCK, &block(track, time, 0x00, &payload)),
-                        uint(BLOCK_DURATION, duration),
-                    ],
-                )),
-            }
+                Some(duration) => {
+                    let duration = uint(BLOCK_DURATION, duration);
+                    let after = duration.len();
+                    (
+                        master(
+                            BLOCK_GROUP,
+                            &[
+                                element(BLOCK, &block(track, time, 0x00, &payload)),
+                                duration,
+                            ],
+                        ),
+                        after,
+                    )
+                }
+            };
+            let payload_end = (bytes.len() - after) as u64;
             written.push(Written {
                 record: BlockRecord {
                     track,
@@ -396,12 +517,56 @@ impl MkvSpec {
                     relative,
                     at: 0,
                     cued,
+                    duration,
+                    len: bytes.len() as u64,
+                    payload_start: payload_end - payload.len() as u64,
+                    payload_end,
                 },
-                payload: len,
+                payload: payload.len() as u64,
             });
+            body.extend(bytes);
         }
-        (element8(CLUSTER, &body), written)
+        let width = if self.cluster_size_widths.is_empty() {
+            8
+        } else {
+            let at = usize::try_from(index).unwrap_or_default() % self.cluster_size_widths.len();
+            self.cluster_size_widths[at]
+        };
+        let mut cluster = id_bytes(CLUSTER);
+        cluster.extend(
+            sized(body.len() as u64, width).unwrap_or_else(|| size8(body.len() as u64).to_vec()),
+        );
+        let header = cluster.len() as u64;
+        cluster.extend(body);
+        (cluster, header, written)
     }
+}
+
+/// Made-up words for subtitle text.
+const WORDS: &[&str] = &[
+    "the", "harbor", "lights", "were", "late", "again", "we", "should", "go", "now", "quiet",
+    "please", "who", "left", "this", "door", "open", "seven", "minutes", "north", "bridge", "keep",
+    "walking", "it", "is", "fine", "listen",
+];
+
+/// One subtitle's text: one or two lines of a few words, UTF-8.
+fn text(rng: &mut SplitMix64) -> Vec<u8> {
+    let lines = 1 + rng.below(2);
+    let mut out = String::new();
+    for line in 0..lines {
+        if line > 0 {
+            out.push('\n');
+        }
+        let words = 2 + rng.below(5);
+        for word in 0..words {
+            if word > 0 {
+                out.push(' ');
+            }
+            let at = usize::try_from(rng.below(WORDS.len() as u64)).unwrap_or_default();
+            out.push_str(WORDS[at]);
+        }
+    }
+    out.into_bytes()
 }
 
 /// A generated file and the record of what is in it. Offsets are absolute.
@@ -419,6 +584,58 @@ pub struct GeneratedMkv {
     pub cues: Range<u64>,
     /// The Tags element, written only with statistics.
     pub tags: Option<Range<u64>>,
+    /// `TimestampScale` in ns, the unit of block times and durations.
+    pub timestamp_scale: u64,
+}
+
+impl GeneratedMkv {
+    /// What the head, Tags and Cues reads may touch: up to the end of the first Cluster's
+    /// header (the Matroska reader stops there), the Tags and the Cues.
+    #[must_use]
+    pub fn index_reads(&self) -> Vec<Range<u64>> {
+        let mut ranges = vec![0..self.clusters.start + CLUSTER_HEADER, self.cues.clone()];
+        ranges.extend(self.tags.clone());
+        ranges
+    }
+
+    /// The SRT the record gives for `track`: its blocks in time order, each from its time
+    /// for its duration, with its frame as text.
+    #[must_use]
+    pub fn srt(&self, track: u64) -> String {
+        let mut blocks: Vec<_> = self.blocks.iter().filter(|b| b.track == track).collect();
+        blocks.sort_by_key(|b| (b.time, b.at));
+        // Block times are in timestamp units; the SRT counts ms.
+        let in_ms = |units: u64| units * self.timestamp_scale / DEFAULT_TIMESTAMP_SCALE;
+        let mut srt = String::new();
+        for (n, block) in blocks.iter().enumerate() {
+            let at = |offset: u64| usize::try_from(offset).unwrap_or(usize::MAX);
+            let frame = self
+                .data
+                .get(at(block.payload_start)..at(block.payload_end))
+                .unwrap_or_default();
+            let end = block.time + block.duration.unwrap_or_default();
+            let _ = write!(
+                srt,
+                "{}\n{} --> {}\n{}\n\n",
+                n + 1,
+                srt_time(in_ms(block.time)),
+                srt_time(in_ms(end)),
+                String::from_utf8_lossy(frame)
+            );
+        }
+        srt
+    }
+}
+
+/// `ms` as SRT writes it: `HH:MM:SS,mmm`.
+fn srt_time(ms: u64) -> String {
+    format!(
+        "{:02}:{:02}:{:02},{:03}",
+        ms / 3_600_000,
+        ms / 60_000 % 60,
+        ms / 1000 % 60,
+        ms % 1000
+    )
 }
 
 /// One track as written.
@@ -434,6 +651,8 @@ pub struct TrackRecord {
     /// The `LanguageBCP47` element, if written.
     pub bcp47: Option<String>,
     pub forced: bool,
+    /// `FlagHearingImpaired` written as 1.
+    pub hearing_impaired: bool,
     pub default: bool,
     /// Blocks written for this track.
     pub frames: u64,
@@ -445,7 +664,7 @@ pub struct TrackRecord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockRecord {
     pub track: u64,
-    /// Absolute timestamp in ms.
+    /// Absolute timestamp in timestamp units: ms at [`DEFAULT_TIMESTAMP_SCALE`].
     pub time: u64,
     /// Absolute offset of the Cluster that holds it.
     pub cluster_at: u64,
@@ -455,6 +674,14 @@ pub struct BlockRecord {
     pub at: u64,
     /// Listed in Cues.
     pub cued: bool,
+    /// `BlockDuration` in timestamp units: set for subtitle blocks, which are `BlockGroup`s.
+    pub duration: Option<u64>,
+    /// Length of the whole block element, header included.
+    pub len: u64,
+    /// Absolute start of the frame's bytes (the payload after the block header).
+    pub payload_start: u64,
+    /// Absolute end of the frame's bytes.
+    pub payload_end: u64,
 }
 
 struct Written {
@@ -492,7 +719,7 @@ fn seek_head(positions: &[(u32, u64)]) -> Vec<u8> {
     )
 }
 
-fn track_entry(track: &TrackRecord) -> Vec<u8> {
+fn track_entry(track: &TrackRecord, encoded: bool) -> Vec<u8> {
     let mut children = vec![
         uint(TRACK_NUMBER, track.number),
         uint(TRACK_UID, track.uid),
@@ -505,6 +732,9 @@ fn track_entry(track: &TrackRecord) -> Vec<u8> {
     // FlagForced is left to its default of 0 unless set.
     if track.forced {
         children.push(uint(FLAG_FORCED, 1));
+    }
+    if track.hearing_impaired {
+        children.push(uint(FLAG_HEARING_IMPAIRED, 1));
     }
     children.push(uint(FLAG_LACING, 0));
     children.push(string(CODEC_ID, &track.codec));
@@ -530,6 +760,15 @@ fn track_entry(track: &TrackRecord) -> Vec<u8> {
         }
         _ => {}
     }
+    if encoded {
+        children.push(master(
+            CONTENT_ENCODINGS,
+            &[master(
+                CONTENT_ENCODING,
+                &[master(CONTENT_COMPRESSION, &[uint(CONTENT_COMP_ALGO, 0)])],
+            )],
+        ));
+    }
     master(TRACK_ENTRY, &children)
 }
 
@@ -537,7 +776,7 @@ fn track_entry(track: &TrackRecord) -> Vec<u8> {
 /// frame.
 fn block(track: u64, time: u64, flags: u8, payload: &[u8]) -> Vec<u8> {
     let mut body = vint(track);
-    // Cluster-relative times stay below CLUSTER_MS, far inside i16.
+    // Cluster-relative times stay below CLUSTER_MS at a scale of 61,036 ns or more, inside i16.
     body.extend_from_slice(&i16::try_from(time).unwrap_or(i16::MAX).to_be_bytes());
     body.push(flags);
     body.extend_from_slice(payload);
@@ -638,6 +877,14 @@ fn vint(n: u64) -> Vec<u8> {
         }
     }
     size8(n).to_vec()
+}
+
+/// `n` as an EBML size of `width` bytes, when it fits (all-ones is reserved).
+fn sized(n: u64, width: usize) -> Option<Vec<u8>> {
+    if !(1..=8).contains(&width) || n >= (1 << (7 * width)) - 1 {
+        return None;
+    }
+    Some((n | (1u64 << (7 * width))).to_be_bytes()[8 - width..].to_vec())
 }
 
 /// An 8-byte EBML size, as mkvmerge writes for Segment and Cluster.

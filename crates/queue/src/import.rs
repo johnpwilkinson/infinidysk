@@ -34,6 +34,7 @@ mod layout;
 mod outputs;
 mod par2;
 mod progress;
+mod subtitle;
 mod track_filter;
 mod volume;
 
@@ -149,6 +150,9 @@ pub enum Imported {
         outputs: Vec<Output>,
         /// First health checks by output index.
         checks: Vec<Option<FirstCheck>>,
+        /// English SRT files made from MKVs' own subtitle blocks, by output index; empty
+        /// unless the import was asked for them.
+        subtitles: Vec<Option<Vec<u8>>>,
         /// What the track filter worked out for each video, by output index; empty when
         /// the `track-filter` experiment is off.
         track_filters: Vec<Option<Outcome>>,
@@ -956,6 +960,8 @@ async fn plan(
 /// `verifier` runs each output's first health check, returned by output index. With a
 /// `track_filter` mode, each video's subtitle patch is worked out last, by output index too.
 /// A job holding only an NZB file returns that file instead, as SABnzbd queues it.
+/// With `subtitles`, each MKV output gets the English SRT of its own subtitle blocks
+/// when one can be made, after the checks; nothing about it fails the import.
 #[allow(
     clippy::too_many_arguments,
     reason = "one caller; each is a separate input of the attempt"
@@ -971,6 +977,7 @@ pub async fn import(
     verifier: Option<&dyn Verifier>,
     source: Option<(BlobId, i64)>,
     repair: bool,
+    subtitles: bool,
     track_filter: Option<Mode>,
 ) -> Result<Imported, Error> {
     let started = Instant::now();
@@ -1017,6 +1024,12 @@ pub async fn import(
         }
         None => Vec::new(),
     };
+    let verified_at = started.elapsed();
+    let subtitles = if subtitles {
+        subtitle::make(job, &outputs).await
+    } else {
+        Vec::new()
+    };
     let ms = |from: Duration, to: Duration| {
         u64::try_from(to.saturating_sub(from).as_millis()).unwrap_or(u64::MAX)
     };
@@ -1030,7 +1043,8 @@ pub async fn import(
         sets_ms = ms(layouts_at, sets_at),
         check_ms = ms(sets_at, check_at),
         ready_ms = ms(check_at, ready_at),
-        verify_ms = ms(ready_at, started.elapsed()),
+        verify_ms = ms(ready_at, verified_at),
+        subtitles_ms = ms(verified_at, started.elapsed()),
         requests = job.progress.issued.load(Ordering::Relaxed),
         slot_ms = wait_ms(waits.budget),
         permit_ms = wait_ms(waits.permit),
@@ -1049,6 +1063,7 @@ pub async fn import(
     Ok(Imported::Files {
         outputs,
         checks: first_checks,
+        subtitles,
         track_filters,
     })
 }

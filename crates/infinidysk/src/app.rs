@@ -1093,6 +1093,11 @@ fn build_vfs(
         // Fails only at shutdown, when nobody records damage anymore.
         let _ = fault_tx.send((id, version, index, fault));
     }));
+    let vfs = if infinidysk_core::experiment(config::ENGLISH_SUBTITLES) {
+        vfs.with_subtitles()
+    } else {
+        vfs
+    };
     let vfs = if infinidysk_core::experiment(config::TRACK_FILTER) {
         vfs.with_track_filter()
     } else {
@@ -1123,6 +1128,9 @@ fn start_worker(
     }
     if infinidysk_core::experiment(config::TRACK_FILTER_HIDE) {
         queue.enable_track_filter_hiding();
+    }
+    if infinidysk_core::experiment(config::ENGLISH_SUBTITLES) {
+        queue.enable_subtitles();
     }
     let queue = Arc::clone(queue);
     tokio::spawn(async move { queue.run().await })

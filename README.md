@@ -105,6 +105,7 @@ Next steps in the docs:
 - NZBs with plain files, multipart files and stored RAR4, RAR5 and 7z members, including encrypted members when the NZB name or metadata carries the password
 - Providers picked from a built-in catalog with backbones, priority levels, a download speed limit and per-provider quotas, optionally all through one SOCKS5 proxy
 - Health checks with media analysis, replacement through the Arr, and PAR2 repair as an experiment
+- English text subtitles of MKV files as a separate `.en.srt` file beside the video, as an experiment
 - Arr queue management, webhooks and a daily library reconciliation
 - SQLite and PostgreSQL, with a move from SQLite to PostgreSQL in the UI
 - Accounts, single sign-on (OIDC) and optional sign-in bypass for local networks
@@ -118,6 +119,10 @@ Next steps in the docs:
 Addon routes, search, indexers, Prowlarr, Watchtower, Preflight and Warden are not in 2.x yet. The [feature comparison](https://www.infinidysk.com/v2/whats-new/#feature-comparison) has the full list.
 
 Compressed archives cannot be streamed. infinidysk detects them and fails the import with a clear reason.
+
+### English subtitles
+
+English subtitles as a separate file is an experiment: enable it in **Settings → Experiments**, then restart. When an MKV file is imported, infinidysk finds the English text subtitle track and reads only its own blocks, through the file's index, not the whole file. It stores them as an SRT file, listed as `<name>.en.srt` beside the MKV in `/content` and `/completed-symlinks`, so media servers can show the subtitles without reading the release. Imports take a little longer while the blocks are read. Files imported while the experiment was off get no SRT. Image subtitles, other languages and files whose index does not list every subtitle block get none, and the import goes on without it.
 
 ### PAR2 repair
 

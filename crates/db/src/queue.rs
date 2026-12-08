@@ -8,8 +8,8 @@ use uuid::Uuid;
 
 use crate::{
     Change, DELETE_UNUSED_BLOB, Db, Error, FirstCheck, Handoff, HealthState, HistoryEntry, Item,
-    ListingChange, Pool, RELEASE_NZB, Repair, handoffs::insert_handoff, history::insert_history,
-    history::insert_history_row, insert_rows, now_ms, on, release_nzb,
+    ListingChange, Pool, RELEASE_NZB, Repair, Subtitle, handoffs::insert_handoff,
+    history::insert_history, history::insert_history_row, insert_rows, now_ms, on, release_nzb,
 };
 
 /// A download waiting to be imported.
@@ -330,6 +330,23 @@ impl Db {
         track_filters: &[(ItemId, BlobId)],
         handoffs: &[Handoff],
     ) -> Result<bool, Error> {
+        self.finish_job_with_subtitles(history, items, blobs, checks, track_filters, &[], handoffs)
+            .await
+    }
+
+    /// [`Db::finish_job`], also linking each of `subtitles` to its item in the same
+    /// transaction. Their blobs come in `blobs`.
+    #[allow(clippy::too_many_arguments)] // One transaction; the arguments name what it links.
+    pub async fn finish_job_with_subtitles(
+        &self,
+        history: &HistoryEntry,
+        items: &[Item],
+        blobs: &[(BlobId, &[u8])],
+        checks: &[(ItemId, FirstCheck)],
+        track_filters: &[(ItemId, BlobId)],
+        subtitles: &[(ItemId, Subtitle)],
+        handoffs: &[Handoff],
+    ) -> Result<bool, Error> {
         let _announcing = self.announcing.read().await;
         let finished = on!(self, pool => {
             let mut tx = pool.begin().await?;
@@ -404,6 +421,16 @@ impl Db {
                         .execute(&mut *tx)
                         .await?;
                     }
+                }
+                for (id, subtitle) in subtitles {
+                    sqlx::query(
+                        "UPDATE items SET subtitle_blob = $2, subtitle_size = $3 WHERE id = $1",
+                    )
+                    .bind(id.0)
+                    .bind(subtitle.blob.0)
+                    .bind(subtitle.size.cast_signed())
+                    .execute(&mut *tx)
+                    .await?;
                 }
                 // A path left by an earlier job holds this job's file now.
                 for f in handoffs {

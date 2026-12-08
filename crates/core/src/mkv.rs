@@ -22,7 +22,7 @@ const SEEK: u32 = 0x4DBB;
 const SEEK_ID: u32 = 0x53AB;
 const SEEK_POSITION: u32 = 0x53AC;
 const TRACKS: u32 = 0x1654_AE6B;
-const TRACK_ENTRY: u32 = 0xAE;
+pub(crate) const TRACK_ENTRY: u32 = 0xAE;
 const TRACK_NUMBER: u32 = 0xD7;
 const TRACK_UID: u32 = 0x73C5;
 const TRACK_TYPE: u32 = 0x83;
@@ -46,6 +46,7 @@ const CUE_TRACK: u32 = 0xF7;
 const CUE_CLUSTER_POSITION: u32 = 0xF1;
 const CUE_RELATIVE_POSITION: u32 = 0xF0;
 pub(crate) const CLUSTER: u32 = 0x1F43_B675;
+const INFO: u32 = 0x1549_A966;
 
 const EBML_ID: [u8; 4] = EBML.to_be_bytes();
 /// Room for any element ID and the first byte of its size, which give the header's length.
@@ -64,6 +65,9 @@ pub struct Mkv {
     pub frames: BTreeMap<u64, u64>,
     /// `None` when the file has no Cues element the reader could find.
     pub cues: Option<Cues>,
+    /// Absolute range of the `Info` body, when an `Info` element comes before the first
+    /// Cluster. Its body is not read.
+    pub info: Option<ByteRange>,
 }
 
 impl Mkv {
@@ -183,6 +187,7 @@ pub struct Reader {
     /// From every Tags element read, the first count for each `TrackUID` winning.
     frames: BTreeMap<u64, u64>,
     cues: Option<Cues>,
+    info: Option<ByteRange>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -237,6 +242,7 @@ impl Reader {
             tracks: None,
             frames: BTreeMap::new(),
             cues: None,
+            info: None,
         }
     }
 
@@ -330,6 +336,9 @@ impl Reader {
                 };
                 if h.id == CLUSTER {
                     return Ok(Phase::Targets);
+                }
+                if h.id == INFO && self.info.is_none() {
+                    self.info = Some(ByteRange { start: h.data, end });
                 }
                 if self.wanted(h.id, pos) {
                     body(&h, end, true)
@@ -478,6 +487,7 @@ impl Reader {
             tracks,
             frames: std::mem::take(&mut self.frames),
             cues: self.cues.take(),
+            info: self.info.take(),
         })
     }
 }
@@ -518,7 +528,7 @@ fn body(h: &Header, end: u64, walking: bool) -> Result<Phase, Error> {
 }
 
 /// The part of `buf` (file bytes from `at`) that covers `need`.
-fn cover(need: ByteRange, at: u64, buf: &[u8]) -> Option<&[u8]> {
+pub(crate) fn cover(need: ByteRange, at: u64, buf: &[u8]) -> Option<&[u8]> {
     if need.is_empty() {
         return Some(&[]);
     }
@@ -572,11 +582,11 @@ pub(crate) fn vint(b: &[u8]) -> Result<(u64, usize), Bad> {
 }
 
 /// One child element inside a body that was read.
-struct Child<'a> {
-    id: u32,
+pub(crate) struct Child<'a> {
+    pub(crate) id: u32,
     /// Absolute offset of the child's header.
     at: u64,
-    body: &'a [u8],
+    pub(crate) body: &'a [u8],
     /// Absolute offset of the child's body.
     body_at: u64,
 }
@@ -591,14 +601,14 @@ impl Child<'_> {
     }
 
     /// An unsigned integer; an empty element takes the schema's `default`, as EBML says.
-    fn uint_or(&self, default: u64) -> Result<u64, Error> {
+    pub(crate) fn uint_or(&self, default: u64) -> Result<u64, Error> {
         if self.body.is_empty() {
             return Ok(default);
         }
         self.uint()
     }
 
-    fn uint(&self) -> Result<u64, Error> {
+    pub(crate) fn uint(&self) -> Result<u64, Error> {
         if self.body.len() > 8 {
             return Err(corrupt(self.at, "integer longer than 8 bytes"));
         }
@@ -617,14 +627,14 @@ impl Child<'_> {
 }
 
 /// The child elements of a body that starts at absolute offset `base`.
-struct Children<'a> {
+pub(crate) struct Children<'a> {
     body: &'a [u8],
     base: u64,
     pos: usize,
     failed: bool,
 }
 
-const fn children(body: &[u8], base: u64) -> Children<'_> {
+pub(crate) const fn children(body: &[u8], base: u64) -> Children<'_> {
     Children {
         body,
         base,

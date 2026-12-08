@@ -8,7 +8,7 @@ use infinidysk_core::{BlobId, ItemId, ItemKind, JobId};
 use infinidysk_db::{
     ArrOwner, Db, Error, FileQuery, FileSort, Handoff, HealthCheck, HealthResult, HealthState,
     HealthStatus, HistoryEntry, HistoryQuery, Item, JobStatus, MediaProbe, OwnedFile, QueueEntry,
-    Recheck, Repair, SubtreeStats,
+    Recheck, Repair, Subtitle, SubtreeStats,
 };
 use items::{
     listing_changes_follow_committed_writes, track_filter_blobs_live_and_die_with_their_item,
@@ -987,6 +987,100 @@ async fn exercise(db: &Db) {
     guarded_writes_for_files_that_need_action(db).await;
     user_requests_for_files_that_need_action(db).await;
     listing_changes_follow_committed_writes(db).await;
+    subtitles(db).await;
+}
+
+/// A finished job's SRT is stored with its file, found by item, folder and id range, and
+/// goes with the file.
+async fn subtitles(db: &Db) {
+    let content = db
+        .item(ItemId::CONTENT)
+        .await
+        .expect("query")
+        .expect("seeded");
+    let job = QueueEntry {
+        id: JobId::new(),
+        created_at: 1,
+        file_name: "subs.nzb".into(),
+        job_name: "subs".into(),
+        category: "tv".into(),
+        priority: 0,
+        post_processing: 3,
+        nzb_blob: BlobId::new(),
+        nzb_size: 3,
+        total_bytes: 10,
+        paused: false,
+        retry_at: None,
+        attempts: 0,
+        stuck_count: 0,
+        last_error: None,
+        content_hash: None,
+    };
+    db.enqueue(&job, b"nzb").await.expect("enqueue");
+    let dir = Item::child(&content, "subs", ItemKind::Directory).expect("valid");
+    let plain = Item::child(&dir, "a.mkv", ItemKind::NzbFile).expect("valid");
+    let video = Item::child(&dir, "b.mkv", ItemKind::NzbFile).expect("valid");
+    let srt = Subtitle {
+        blob: BlobId::new(),
+        size: 4,
+    };
+    let history = HistoryEntry {
+        id: job.id,
+        created_at: 2,
+        file_name: job.file_name.clone(),
+        job_name: job.job_name.clone(),
+        category: job.category.clone(),
+        status: JobStatus::Completed,
+        total_bytes: job.total_bytes,
+        download_seconds: 1,
+        fail_message: None,
+        download_dir: Some(dir.id),
+        nzb_blob: Some(job.nzb_blob),
+        storage: None,
+    };
+    assert!(
+        db.finish_job_with_subtitles(
+            &history,
+            &[dir.clone(), plain.clone(), video.clone()],
+            &[(srt.blob, b"srt!")],
+            &[],
+            &[],
+            &[(video.id, srt)],
+            &[],
+        )
+        .await
+        .expect("finish")
+    );
+    assert_eq!(db.subtitle(video.id).await.expect("query"), Some(srt));
+    assert_eq!(db.subtitle(plain.id).await.expect("query"), None);
+    assert_eq!(
+        db.subtitles(dir.id).await.expect("query"),
+        [(video.id, srt)]
+    );
+    assert_eq!(
+        db.subtitles_in_id_range(dir.id, None).await.expect("query"),
+        [(video.id, srt)]
+    );
+    assert_eq!(
+        db.subtitles_in_id_range(dir.id, Some(video.id))
+            .await
+            .expect("query"),
+        []
+    );
+    assert_eq!(
+        db.subtitles_in_id_range(video.id, Some(ItemId::new()))
+            .await
+            .expect("query"),
+        [(video.id, srt)]
+    );
+    assert_eq!(
+        db.blob(srt.blob).await.expect("query").as_deref(),
+        Some(&b"srt!"[..])
+    );
+    db.delete_item(video.id).await.expect("delete");
+    assert_eq!(db.blob(srt.blob).await.expect("query"), None);
+    assert_eq!(db.subtitles(dir.id).await.expect("query"), []);
+    db.delete_item(dir.id).await.expect("delete");
 }
 
 #[tokio::test]
@@ -1065,6 +1159,118 @@ async fn postgres_storage_round_trips() {
     db.close().await;
     let drop = sqlx::AssertSqlSafe(format!("DROP DATABASE {name}"));
     sqlx::query(drop).execute(&admin).await.expect("drop");
+}
+
+/// One finished job stores a file's track filter and its SRT together.
+#[tokio::test]
+async fn one_finish_stores_a_files_track_filter_and_srt() {
+    let path = temp_sqlite();
+    let db = Db::connect(&format!("sqlite:{}", path.display()))
+        .await
+        .expect("connect");
+    let content = db
+        .item(ItemId::CONTENT)
+        .await
+        .expect("query")
+        .expect("seeded");
+    let job = QueueEntry {
+        id: JobId::new(),
+        created_at: 1,
+        file_name: "both.nzb".into(),
+        job_name: "both".into(),
+        category: "tv".into(),
+        priority: 0,
+        post_processing: 3,
+        nzb_blob: BlobId::new(),
+        nzb_size: 3,
+        total_bytes: 1,
+        paused: false,
+        retry_at: None,
+        attempts: 0,
+        stuck_count: 0,
+        last_error: None,
+        content_hash: None,
+    };
+    db.enqueue(&job, b"nzb").await.expect("enqueue");
+    let dir = Item::child(&content, "both", ItemKind::Directory).expect("valid");
+    let clip = Item::child(&dir, "Clip.mkv", ItemKind::NzbFile).expect("valid");
+    let filter = BlobId::new();
+    let srt = Subtitle {
+        blob: BlobId::new(),
+        size: 4,
+    };
+    let history = HistoryEntry {
+        id: job.id,
+        created_at: 2,
+        file_name: job.file_name.clone(),
+        job_name: job.job_name.clone(),
+        category: job.category.clone(),
+        status: JobStatus::Completed,
+        total_bytes: job.total_bytes,
+        download_seconds: 1,
+        fail_message: None,
+        download_dir: Some(dir.id),
+        nzb_blob: Some(job.nzb_blob),
+        storage: None,
+    };
+    assert!(
+        db.finish_job_with_subtitles(
+            &history,
+            &[dir.clone(), clip.clone()],
+            &[(filter, b"filter"), (srt.blob, b"srt!")],
+            &[],
+            &[(clip.id, filter)],
+            &[(clip.id, srt)],
+            &[],
+        )
+        .await
+        .expect("finish")
+    );
+    assert_eq!(
+        db.track_filter(clip.id).await.expect("query").as_deref(),
+        Some(&b"filter"[..])
+    );
+    assert_eq!(db.subtitle(clip.id).await.expect("query"), Some(srt));
+    db.close().await;
+    remove_set(&path);
+}
+
+/// No two migrations of one database share a version: sqlx would try both on a fresh
+/// database, and the second would fail.
+#[test]
+fn each_migration_has_its_own_version() {
+    for db in ["sqlite", "postgres"] {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("migrations")
+            .join(db);
+        let mut versions: Vec<(u64, String)> = std::fs::read_dir(&dir)
+            .expect("migrations folder")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|name| {
+                std::path::Path::new(name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("sql"))
+            })
+            .map(|name| {
+                let version = name.split('_').next().expect("split yields one").parse();
+                (version.expect("a numbered migration"), name)
+            })
+            .collect();
+        versions.sort();
+        for pair in versions.windows(2) {
+            assert_ne!(
+                pair[0].0, pair[1].0,
+                "{db}: {} and {}",
+                pair[0].1, pair[1].1
+            );
+        }
+    }
 }
 
 fn temp_sqlite() -> std::path::PathBuf {

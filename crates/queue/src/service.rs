@@ -14,7 +14,7 @@ use infinidysk_core::{
     BlobId, FileMeta, ItemId, ItemKind, JobId, blob, media, name::fold, track_filter,
 };
 use infinidysk_db::{
-    Change, Db, FirstCheck, Handoff, HistoryEntry, Item, JobStatus, QueueEntry, now_ms,
+    Change, Db, FirstCheck, Handoff, HistoryEntry, Item, JobStatus, QueueEntry, Subtitle, now_ms,
 };
 use infinidysk_nntp::Client;
 use tokio::sync::Notify;
@@ -151,6 +151,8 @@ pub struct Queue {
     handoff: OnceLock<Arc<dyn HandoffWriter>>,
     verifier: OnceLock<Arc<dyn Verifier>>,
     par2: AtomicBool,
+    /// Imports make each MKV's English SRT from its own subtitle blocks.
+    subtitles: AtomicBool,
     track_filter: AtomicBool,
     track_filter_hide: AtomicBool,
     /// An inspection is running; one at a time.
@@ -237,6 +239,8 @@ enum Outcome {
         outputs: Vec<Output>,
         /// First health checks by output index.
         checks: Vec<Option<FirstCheck>>,
+        /// SRT files by output index; empty when none were made.
+        subtitles: Vec<Option<Vec<u8>>>,
         /// Track-filter outcomes by output index.
         track_filters: Vec<Option<track_filter::Outcome>>,
         /// Posting time, Unix seconds.
@@ -321,6 +325,7 @@ impl Queue {
             handoff: OnceLock::new(),
             verifier: OnceLock::new(),
             par2: AtomicBool::new(false),
+            subtitles: AtomicBool::new(false),
             track_filter: AtomicBool::new(false),
             track_filter_hide: AtomicBool::new(false),
             inspecting: AtomicBool::new(false),
@@ -344,6 +349,12 @@ impl Queue {
     /// Enable parked imports while their original articles are reconstructed.
     pub fn enable_par2(&self) {
         self.par2.store(true, Ordering::Release);
+    }
+
+    /// Imports from now on store each MKV's English SRT, made from the file's own subtitle
+    /// blocks, with its item.
+    pub fn enable_subtitles(&self) {
+        self.subtitles.store(true, Ordering::Release);
     }
 
     /// Work out, at import, how to remove the cue points of each video file's subtitle
@@ -795,20 +806,18 @@ impl Queue {
             Outcome::Done {
                 outputs,
                 checks,
+                subtitles,
                 track_filters,
                 released,
                 inner,
             } => {
-                self.publish(
-                    job,
-                    started,
-                    &outputs,
-                    &checks,
-                    &track_filters,
-                    released,
-                    inner,
-                )
-                .await
+                let made = Made {
+                    outputs: &outputs,
+                    checks: &checks,
+                    subtitles: &subtitles,
+                    track_filters: &track_filters,
+                };
+                self.publish(job, started, made, released, inner).await
             }
             Outcome::Removed => {
                 tracing::info!(job = %job.id, "job removed while importing; import cancelled");
@@ -866,12 +875,16 @@ impl Queue {
         &self,
         job: &QueueEntry,
         started: Instant,
-        outputs: &[Output],
-        checks: &[Option<FirstCheck>],
-        track_filters: &[Option<track_filter::Outcome>],
+        made: Made<'_>,
         released: Option<i64>,
         inner: Option<Inner>,
     ) -> Result<(), Error> {
+        let Made {
+            outputs,
+            checks,
+            subtitles,
+            track_filters,
+        } = made;
         let content = self
             .db
             .item(ItemId::CONTENT)
@@ -920,6 +933,11 @@ impl Queue {
         };
         history.storage = written.as_ref().map(|w| w.storage.clone());
         let handoffs = written.as_ref().map_or(&[][..], |w| w.files.as_slice());
+        let mut srts: Vec<(ItemId, Subtitle)> = Vec::new();
+        for (item, subtitle, data) in subtitle_blobs(&files, subtitles, outputs).await {
+            blobs.push((subtitle.blob, data));
+            srts.push((item, subtitle));
+        }
         let mut links = Vec::new();
         for &(item, i) in &files {
             let Some(Some(outcome)) = track_filters.get(i) else {
@@ -947,7 +965,7 @@ impl Queue {
             .collect();
         let finished = self
             .db
-            .finish_job(&history, &items, &blobs, &checks, &links, handoffs)
+            .finish_job_with_subtitles(&history, &items, &blobs, &checks, &links, &srts, handoffs)
             .await;
         if !matches!(finished, Ok(true))
             && let (Some(writer), Some(written)) = (self.handoff.get(), &written)
@@ -1045,6 +1063,7 @@ impl Queue {
                         .filter(|_| inner.is_none())
                         .map(|source| (source.nzb(), source.generation())),
                     source.is_some(),
+                    self.subtitles.load(Ordering::Acquire),
                     self.track_filter_mode(),
                 ) => imported,
             };
@@ -1052,6 +1071,7 @@ impl Queue {
                 Ok(Imported::Files {
                     outputs,
                     checks,
+                    subtitles,
                     track_filters,
                 }) => {
                     if let Some(source) = &source
@@ -1064,6 +1084,7 @@ impl Queue {
                     return Ok(Outcome::Done {
                         outputs,
                         checks,
+                        subtitles,
                         track_filters,
                         released: parsed.files.iter().filter_map(|f| f.date).min(),
                         inner,
@@ -1279,6 +1300,50 @@ impl Queue {
 }
 
 type Blobs = Vec<(BlobId, Vec<u8>)>;
+
+/// What a successful import made: outputs, and by output index, first checks, SRTs and
+/// track-filter outcomes.
+#[derive(Clone, Copy)]
+struct Made<'a> {
+    outputs: &'a [Output],
+    checks: &'a [Option<FirstCheck>],
+    subtitles: &'a [Option<Vec<u8>>],
+    track_filters: &'a [Option<track_filter::Outcome>],
+}
+
+/// Each SRT of `subtitles` (by output index) as a new blob for the item of its output in
+/// `files`. One that cannot be encoded is left out.
+async fn subtitle_blobs(
+    files: &Files,
+    subtitles: &[Option<Vec<u8>>],
+    outputs: &[Output],
+) -> Vec<(ItemId, Subtitle, Vec<u8>)> {
+    let mut out = Vec::new();
+    for &(item, i) in files {
+        let Some(Some(srt)) = subtitles.get(i) else {
+            continue;
+        };
+        let size = srt.len() as u64;
+        let srt = srt.clone();
+        match blocking(move || blob::encode_subtitle(&srt)).await {
+            Ok(data) => out.push((
+                item,
+                Subtitle {
+                    blob: BlobId::new(),
+                    size,
+                },
+                data,
+            )),
+            Err(error) => tracing::debug!(
+                target: "infinidysk_queue::import",
+                file = %outputs.get(i).map_or_default(|o| o.path.join("/")),
+                reason = %error,
+                "no English SRT for the file: it could not be stored"
+            ),
+        }
+    }
+    out
+}
 /// Each file's id with the index of its output.
 type Files = Vec<(ItemId, usize)>;
 
@@ -1331,7 +1396,7 @@ fn tree(
     Ok((items, blobs, files))
 }
 
-fn elapsed_ms(started: Instant) -> u64 {
+pub(crate) fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 

@@ -89,6 +89,38 @@ impl Volume {
         self.crypt.as_ref().map_or_else(|| self.size(), |c| c.size)
     }
 
+    /// Bytes of the volume's first article: plain posted files have their articles at
+    /// multiples of it. `0` for a volume without segments.
+    pub(super) fn article_size(&self) -> u64 {
+        self.parts
+            .first()
+            .and_then(|p| p.segments.items.first())
+            .map_or(0, |s| u64::from(s.size))
+    }
+
+    /// Message ids of the segments holding volume bytes `range`, for a volume read as
+    /// posted; empty for an encrypted one, whose reads cover more than they return.
+    pub(super) fn segment_ids(&self, range: Range<u64>) -> Vec<String> {
+        if self.crypt.is_some() || !self.slices.is_empty() {
+            return Vec::new();
+        }
+        let mut ids = Vec::new();
+        for (part, range) in self.overlaps(range) {
+            let mut at = part.offset;
+            for segment in &part.segments.items {
+                let next = at.saturating_add(u64::from(segment.size));
+                if next > range.start && at < range.end && !segment.id.is_empty() {
+                    ids.push(segment.id.clone());
+                }
+                if next >= range.end {
+                    break;
+                }
+                at = next;
+            }
+        }
+        ids
+    }
+
     /// For each part overlapping volume bytes `range`: the part and the overlap in the
     /// coordinates of its segments.
     fn overlaps(&self, range: Range<u64>) -> impl Iterator<Item = (&FilePart, Range<u64>)> {

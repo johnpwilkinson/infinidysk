@@ -16,6 +16,9 @@ use super::articles::join_all;
 use super::{Job, Output, Progress, Rules, Volume, bare};
 use crate::service::elapsed_ms;
 
+/// Why a file gets no SRT when another file in its folder has the SRT's name.
+pub const NAME_TAKEN: &str = "another file in its folder has the SRT's name";
+
 /// Whether a playback read is open: an SRT made on request starts no new read while it
 /// is. A read already started finishes.
 pub type Playing = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -145,7 +148,7 @@ fn names(outputs: &[Output]) -> Vec<bool> {
                 tracing::debug!(
                     target: "infinidysk_queue::import",
                     file = output.path.join("/"),
-                    reason = "another file in its folder has the SRT's name",
+                    reason = NAME_TAKEN,
                     "no English SRT for the file"
                 );
                 return false;

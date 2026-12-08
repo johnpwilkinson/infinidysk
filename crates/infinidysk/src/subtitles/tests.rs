@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::time::Duration;
 
 use infinidysk_core::{BlobId, ItemKind};
-use infinidysk_db::JobStatus;
+use infinidysk_db::{HealthState, JobStatus};
 use infinidysk_nntp::{Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
 use infinidysk_queue::{Queue, Submission};
 use infinidysk_stream::Budget;

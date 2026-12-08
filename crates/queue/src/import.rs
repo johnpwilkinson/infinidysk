@@ -50,7 +50,7 @@ pub use inspect::{
     Inspector, Level, Timings,
 };
 pub use progress::{Progress, Snapshot, Step};
-pub use subtitle::{OnRequest, Playing, Unmade, on_request};
+pub use subtitle::{NAME_TAKEN, OnRequest, Playing, Unmade, on_request};
 
 /// Requests in flight per import, across its steps.
 ///

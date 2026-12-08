@@ -14,9 +14,9 @@ use axum::extract::Path;
 use axum::http::StatusCode;
 use infinidysk_core::subtitle::srt_name;
 use infinidysk_core::{ItemId, blob};
-use infinidysk_db::{Db, HealthState, Item};
+use infinidysk_db::{Db, Item};
 use infinidysk_nntp::Client;
-use infinidysk_queue::import::{self, Playing, Unmade};
+use infinidysk_queue::import::{self, NAME_TAKEN, Playing, Unmade};
 use serde::Serialize;
 use tokio::sync::Semaphore;
 use utoipa::ToSchema;
@@ -24,12 +24,11 @@ use uuid::Uuid;
 
 use crate::admin::{Admin, ApiError, Fail};
 use crate::config::{ENGLISH_SUBTITLES, ENGLISH_SUBTITLES_ON_REQUEST};
+use crate::files::{REPLACED, being_replaced};
 
 const OFF: &str = "SRTs are made on request only while \"English subtitles made on request\" \
                    and \"English subtitles as a separate file\" are on";
 const NOT_MKV: &str = "only MKV files get an SRT";
-const NAME_TAKEN: &str = "another file in its folder has the SRT's name";
-const REPLACED: &str = "the file is being replaced";
 
 /// What the two subtitle experiments switch on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +106,32 @@ impl From<Refusal> for Fail {
     }
 }
 
+/// Why an item gets no SRT, by what is wrong with it.
+#[derive(Debug, Clone, Copy)]
+enum Unfit {
+    /// Answered `400`.
+    Bad(&'static str),
+    /// Answered `409`.
+    Conflict(&'static str),
+}
+
+impl Unfit {
+    const fn reason(self) -> &'static str {
+        match self {
+            Self::Bad(reason) | Self::Conflict(reason) => reason,
+        }
+    }
+}
+
+impl From<Unfit> for Refusal {
+    fn from(unfit: Unfit) -> Self {
+        match unfit {
+            Unfit::Bad(reason) => Self::Bad(reason.to_owned()),
+            Unfit::Conflict(reason) => Self::Conflict(reason.to_owned()),
+        }
+    }
+}
+
 /// A request's state while the server runs; none once its SRT is stored.
 #[derive(Debug, Clone)]
 enum Asked {
@@ -156,15 +181,18 @@ impl Subtitles {
         if matches!(self.asked().get(&id), Some(Asked::Making)) {
             return Ok(Taken::Already(State::Making));
         }
-        if let Err(refusal) = self.check(&item).await {
-            if let Refusal::Bad(reason) | Refusal::Conflict(reason) = &refusal {
-                let mut asked = self.asked();
-                // A make started meanwhile keeps its state.
-                if !matches!(asked.get(&id), Some(Asked::Making)) {
-                    asked.insert(id, Asked::Refused(reason.clone()));
-                }
-            }
-            return Err(refusal);
+        if let Some(unfit) = self.check(&item).await? {
+            let refused = || Asked::Refused(unfit.reason().to_owned());
+            // A make started meanwhile keeps its state.
+            self.asked()
+                .entry(id)
+                .and_modify(|asked| {
+                    if !matches!(asked, Asked::Making) {
+                        *asked = refused();
+                    }
+                })
+                .or_insert_with(refused);
+            return Err(unfit.into());
         }
         {
             let mut asked = self.asked();
@@ -178,23 +206,20 @@ impl Subtitles {
     }
 
     /// Why `item` gets no SRT, if it does not.
-    async fn check(&self, item: &Item) -> Result<(), Refusal> {
+    async fn check(&self, item: &Item) -> Result<Option<Unfit>, infinidysk_db::Error> {
         let srt = srt_name(&item.name).filter(|_| item.meta_blob.is_some());
         let Some(srt) = srt else {
-            return Err(Refusal::Bad(NOT_MKV.to_owned()));
+            return Ok(Some(Unfit::Bad(NOT_MKV)));
         };
-        if matches!(
-            item.health_state,
-            HealthState::Repairing | HealthState::Hidden
-        ) {
-            return Err(Refusal::Conflict(REPLACED.to_owned()));
+        if being_replaced(item) {
+            return Ok(Some(Unfit::Conflict(REPLACED)));
         }
         if let Some(parent) = item.parent
             && self.db.has_child_named(parent, &srt).await?
         {
-            return Err(Refusal::Conflict(NAME_TAKEN.to_owned()));
+            return Ok(Some(Unfit::Conflict(NAME_TAKEN)));
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Where item `id`'s SRT stands, whatever the modes.
@@ -221,8 +246,7 @@ impl Subtitles {
     async fn make(self: Arc<Self>, id: ItemId) {
         // The semaphore is never closed, so this waits for the turn and gets it.
         let _turn = Arc::clone(&self.turn).acquire_owned().await;
-        let started = Instant::now();
-        let outcome = self.make_one(id, started).await;
+        let outcome = self.make_one(id).await;
         let mut asked = self.asked();
         match outcome {
             Ok(()) => {
@@ -238,8 +262,9 @@ impl Subtitles {
     /// is no SRT. Every outcome is logged here once: what leaves no SRT by design at
     /// `info`, read failures and server faults at `warn`. A server fault's error goes only
     /// to the log.
-    async fn make_one(&self, id: ItemId, started: Instant) -> Result<(), String> {
-        let refused = |file: &str, reason: String| {
+    async fn make_one(&self, id: ItemId) -> Result<(), String> {
+        let started = Instant::now();
+        let refused = |file: Option<&str>, reason: String| {
             tracing::info!(
                 target: "infinidysk::subtitles",
                 item = %id,
@@ -266,12 +291,7 @@ impl Subtitles {
         let item = match self.db.item(id).await {
             Ok(Some(item)) => item,
             Ok(None) => {
-                tracing::info!(
-                    target: "infinidysk::subtitles",
-                    item = %id,
-                    reason = "the file is gone",
-                    "no English SRT made on request"
-                );
+                refused(None, "the file is gone".to_owned());
                 return Ok(());
             }
             Err(error) => return Err(fault(None, "reading the file failed", &error)),
@@ -280,27 +300,16 @@ impl Subtitles {
         match self.db.subtitle(id).await {
             Ok(None) => {}
             Ok(Some(_)) => {
-                refused(file, "the file has an SRT already".to_owned());
+                refused(Some(file), "the file has an SRT already".to_owned());
                 return Ok(());
             }
             Err(error) => return Err(fault(Some(file), "reading the file failed", &error)),
         }
         // What the request checked may have changed while it waited for its turn.
         match self.check(&item).await {
-            Ok(()) => {}
-            Err(Refusal::Bad(reason) | Refusal::Conflict(reason)) => {
-                return Err(refused(file, reason));
-            }
-            Err(Refusal::Db(error)) => {
-                return Err(fault(Some(file), "reading the file failed", &error));
-            }
-            Err(refusal @ (Refusal::NotFound | Refusal::Off)) => {
-                return Err(fault(
-                    Some(file),
-                    "checking the file failed",
-                    &format!("{refusal:?}"),
-                ));
-            }
+            Ok(None) => {}
+            Ok(Some(unfit)) => return Err(refused(Some(file), unfit.reason().to_owned())),
+            Err(error) => return Err(fault(Some(file), "reading the file failed", &error)),
         }
         let meta = match item.meta_blob {
             Some(meta) => self.db.blob(meta).await,
@@ -308,7 +317,12 @@ impl Subtitles {
         };
         let meta = match meta {
             Ok(Some(meta)) => meta,
-            Ok(None) => return Err(refused(file, "the file's metadata is gone".to_owned())),
+            Ok(None) => {
+                return Err(refused(
+                    Some(file),
+                    "the file's metadata is gone".to_owned(),
+                ));
+            }
             Err(error) => {
                 return Err(fault(
                     Some(file),
@@ -322,7 +336,7 @@ impl Subtitles {
         let made = import::on_request(&self.client, file, &meta, Arc::clone(&self.playing))
             .await
             .map_err(|unmade| match unmade {
-                Unmade::Reader(reason) => refused(file, reason),
+                Unmade::Reader(reason) => refused(Some(file), reason),
                 Unmade::Read(reason) => failed(Some(file), reason),
             })?;
         let text = made.srt.text.into_bytes();
@@ -352,7 +366,10 @@ impl Subtitles {
                 Ok(())
             }
             Ok(false) => {
-                refused(file, "the file is gone or has an SRT already".to_owned());
+                refused(
+                    Some(file),
+                    "the file is gone or has an SRT already".to_owned(),
+                );
                 Ok(())
             }
             Err(error) => Err(fault(Some(file), "storing the SRT failed", &error)),

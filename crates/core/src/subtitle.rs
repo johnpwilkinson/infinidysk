@@ -684,15 +684,20 @@ fn located(mkv: &Mkv, track: &Track, file_size: u64) -> Result<Vec<Block>, NoSrt
 /// What the `BlockGroup` of `track` that may start `b`, the bytes read from that start,
 /// is so far: a known-size `BlockGroup` of at most [`BLOCK_MAX`] bytes whose first child
 /// is a known-size `Block` of `track` inside it. A `SimpleBlock` has no `BlockDuration`,
-/// so it is never one. Each [`Probe::Need`] lies inside any valid block at this start.
+/// so it is never one. Each check runs as soon as its bytes are read. A start that needs
+/// more asks for the bytes up to its next check, and at least [`MIN_BLOCK`]: each
+/// [`Probe::Need`] lies inside any valid block at this start.
 fn probe(b: &[u8], track: u64) -> Probe {
-    let need = |n: usize| (b.len() < n).then_some(Probe::Need(n));
+    let need = |n: usize| (b.len() < n).then_some(Probe::Need(n.max(MIN_BLOCK)));
     let size_len = |first: u8| (first != 0).then(|| first.leading_zeros() as usize + 1);
-    if let Some(need) = need(MIN_BLOCK) {
+    if let Some(need) = need(1) {
         return need;
     }
     if b[0] != BLOCK_GROUP {
         return Probe::Invalid;
+    }
+    if let Some(need) = need(2) {
+        return need;
     }
     let Some(len) = size_len(b[1]) else {
         return Probe::Invalid;
@@ -712,11 +717,14 @@ fn probe(b: &[u8], track: u64) -> Probe {
         return Probe::Invalid;
     };
     // The Block, first in the group.
-    if let Some(need) = need(header + 2) {
+    if let Some(need) = need(header + 1) {
         return need;
     }
     if b[header] != BLOCK {
         return Probe::Invalid;
+    }
+    if let Some(need) = need(header + 2) {
+        return need;
     }
     let Some(len) = size_len(b[header + 1]) else {
         return Probe::Invalid;
@@ -871,8 +879,19 @@ mod tests {
         assert_eq!(probe(&group, 5), Probe::Whole(13));
         // Each need lies inside the group.
         assert_eq!(probe(&[], 5), Probe::Need(MIN_BLOCK));
-        assert_eq!(probe(&group[..9], 5), Probe::Need(MIN_BLOCK));
+        assert_eq!(probe(&group[..3], 5), Probe::Need(MIN_BLOCK));
+        assert_eq!(probe(&group[..9], 5), Probe::Need(13));
         assert_eq!(probe(&group[..12], 5), Probe::Need(13));
+        // Each check runs on the bytes it has, before MIN_BLOCK of them are read.
+        assert_eq!(probe(&[0x83], 5), Probe::Invalid, "no BlockGroup ID");
+        assert_eq!(probe(&[0xA0, 0], 5), Probe::Invalid, "no size marker");
+        assert_eq!(
+            probe(&[0xA0, 0x84], 5),
+            Probe::Invalid,
+            "shorter than any block"
+        );
+        assert_eq!(probe(&group[..2], 4), Probe::Need(MIN_BLOCK));
+        assert_eq!(probe(&group[..5], 4), Probe::Invalid, "another track");
         assert_eq!(probe(&group, 4), Probe::Invalid, "another track");
         let pad = |mut bytes: Vec<u8>| {
             bytes.resize(16, 0);

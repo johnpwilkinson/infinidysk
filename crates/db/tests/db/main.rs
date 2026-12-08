@@ -1235,6 +1235,44 @@ async fn one_finish_stores_a_files_track_filter_and_srt() {
     remove_set(&path);
 }
 
+/// No two migrations of one database share a version: sqlx would try both on a fresh
+/// database, and the second would fail.
+#[test]
+fn each_migration_has_its_own_version() {
+    for db in ["sqlite", "postgres"] {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("migrations")
+            .join(db);
+        let mut versions: Vec<(u64, String)> = std::fs::read_dir(&dir)
+            .expect("migrations folder")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|name| {
+                std::path::Path::new(name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("sql"))
+            })
+            .map(|name| {
+                let version = name.split('_').next().expect("split yields one").parse();
+                (version.expect("a numbered migration"), name)
+            })
+            .collect();
+        versions.sort();
+        for pair in versions.windows(2) {
+            assert_ne!(
+                pair[0].0, pair[1].0,
+                "{db}: {} and {}",
+                pair[0].1, pair[1].1
+            );
+        }
+    }
+}
+
 fn temp_sqlite() -> std::path::PathBuf {
     std::env::temp_dir().join(format!("infinidysk-db-{}.sqlite", ItemId::new()))
 }

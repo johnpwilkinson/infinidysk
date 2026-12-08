@@ -1093,6 +1093,11 @@ fn build_vfs(
         // Fails only at shutdown, when nobody records damage anymore.
         let _ = fault_tx.send((id, version, index, fault));
     }));
+    let vfs = if infinidysk_core::experiment(config::TRACK_FILTER) {
+        vfs.with_track_filter()
+    } else {
+        vfs
+    };
     // Repairs replace bytes under open readers, so every read must coordinate.
     let vfs = Arc::new(if infinidysk_core::experiment("par2-repair") {
         vfs.with_repair_publisher()

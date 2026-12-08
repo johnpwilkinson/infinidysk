@@ -13,15 +13,15 @@
 //!   points at it and the `CRC-32` of each `SeekHead` holding one become Voids of the same
 //!   length.
 //!
-//! Every variant is made of same-length overwrites, stored as a [`Mode::Trim`] patch in the
-//! trim's format, so serving it is the trim's code.
+//! Every variant is made of same-length overwrites, stored as a
+//! [`Mode::Trim`](super::Mode::Trim) patch in the trim's format, so serving it is the trim's
+//! code.
 
-use std::borrow::Cow;
 use std::fmt;
 
 use super::{
-    CuesLayout, Edit, Mode, NoPatch, Patch, corrupt, cues_edit, subtitle_numbers, trim, trim_point,
-    unique_track_numbers, void,
+    NoPatch, Patch, in_file_order, track_numbers, trim, trim_cues, trim_patch,
+    unique_track_numbers, void_edits,
 };
 use crate::ByteRange;
 use crate::mkv::{CUES, CuePoint, Cues, Mkv, TrackKind};
@@ -38,7 +38,7 @@ const NO_SPAN: &str = "the Cues span no time";
 const SECOND_CUES: &str = "a SeekHead names a second Cues element";
 const NOTHING_LEFT: &str = "no cue point would be left";
 
-/// Which Cues a [`Mode::Trim`] patch serves. The default is the trim.
+/// Which Cues a [`Mode::Trim`](super::Mode::Trim) patch serves. The default is the trim.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CuesVariant {
     pub keep: Keep,
@@ -120,9 +120,9 @@ pub fn budget_every_ms(span_ms: u64, file_size: u64, max_ms: u64) -> Option<u64>
     Some(every.min(max_ms))
 }
 
-/// Works out the [`Mode::Trim`] patch that serves `variant`'s Cues for a file of
-/// `file_size` bytes. `timestamp_scale` is the file's, in ns, `None` when it could not be
-/// read; only variants that pick points by time need it.
+/// Works out the [`Mode::Trim`](super::Mode::Trim) patch that serves `variant`'s Cues for a
+/// file of `file_size` bytes. `timestamp_scale` is the file's, in ns, `None` when it could
+/// not be read; only variants that pick points by time need it.
 ///
 /// The default variant returns the trim's patch, or its refusal. Every other variant
 /// refuses as the trim does a file with no Cues or two `TrackEntries` with one number, but
@@ -144,13 +144,8 @@ pub fn work_out_cues(
     if variant.keep == Keep::None {
         return no_cues(mkv, cues);
     }
-    let subtitles = subtitle_numbers(mkv);
-    let video: Vec<u64> = mkv
-        .tracks
-        .iter()
-        .filter(|t| t.kind == TrackKind::Video)
-        .map(|t| t.number)
-        .collect();
+    let subtitles = track_numbers(mkv, TrackKind::Subtitle);
+    let video = track_numbers(mkv, TrackKind::Video);
     // The time keeps choose among, and serve, only points a video track is cued in.
     let candidate = |p: &CuePoint| match variant.keep {
         Keep::All => p.positions.iter().any(|q| !subtitles.contains(&q.track)),
@@ -162,33 +157,8 @@ pub fn work_out_cues(
         return Err(NoPatch::Variant(NOTHING_LEFT));
     }
     let served = select(&left, variant.keep, file_size, timestamp_scale)?;
-
-    let layout = CuesLayout::of(cues)?;
-    let mut kept: Vec<Cow<'_, [u8]>> = Vec::with_capacity(served.len());
-    for point in served {
-        let bytes = layout.point_bytes(cues, point)?;
-        let names_subtitle = point.positions.iter().any(|q| subtitles.contains(&q.track));
-        if !variant.lean && !names_subtitle {
-            kept.push(Cow::Borrowed(bytes));
-            continue;
-        }
-        // Never `None`: every point left names a track that is not a subtitle.
-        let rewritten = trim_point(bytes, point, &subtitles, variant.lean)
-            .map_err(|reason| corrupt(point.range.start, reason))?
-            .ok_or_else(|| corrupt(point.range.start, "a kept CuePoint left with no position"))?;
-        kept.push(Cow::Owned(rewritten));
-    }
-    let edit = cues_edit(cues, &layout, &kept)?.ok_or(NoPatch::CuesUnchanged)?;
+    let edit = trim_cues(cues, served, &subtitles, variant.lean)?.ok_or(NoPatch::CuesUnchanged)?;
     Ok(trim_patch(vec![edit]))
-}
-
-fn trim_patch(edits: Vec<Edit>) -> Patch {
-    Patch {
-        mode: Mode::Trim,
-        hidden: Vec::new(),
-        edits,
-        blocks: Vec::new(),
-    }
 }
 
 /// The points `keep` serves, in order, from `points`, the points left after the trim.
@@ -198,22 +168,21 @@ fn select<'a>(
     file_size: u64,
     timestamp_scale: Option<u64>,
 ) -> Result<Vec<&'a CuePoint>, NoPatch> {
-    let (dense_ms, every_ms) = match keep {
-        Keep::All => return Ok(points.to_vec()),
-        Keep::None => return Ok(Vec::new()),
+    let (dense_ms, mut every_ms) = match keep {
+        // `None` never gets here (it serves no Cues); like `All`, it picks nothing by time.
+        Keep::All | Keep::None => return Ok(points.to_vec()),
         Keep::Every { every_ms } => (0, every_ms),
         Keep::DenseStart { dense_ms, every_ms } => (dense_ms, every_ms),
-        Keep::Budget { max_ms } => {
-            let scale = timestamp_scale.ok_or(NoPatch::Variant(NO_SCALE))?;
-            let first = points.iter().map(|p| p.time).min().unwrap_or_default();
-            let last = points.iter().map(|p| p.time).max().unwrap_or_default();
-            let span = ms(last, scale).saturating_sub(ms(first, scale));
-            let every =
-                budget_every_ms(span, file_size, max_ms).ok_or(NoPatch::Variant(NO_SPAN))?;
-            (0, every)
-        }
+        // Worked out below, once the scale is known.
+        Keep::Budget { .. } => (0, 0),
     };
     let scale = timestamp_scale.ok_or(NoPatch::Variant(NO_SCALE))?;
+    if let Keep::Budget { max_ms } = keep {
+        let first = points.iter().map(|p| p.time).min().unwrap_or_default();
+        let last = points.iter().map(|p| p.time).max().unwrap_or_default();
+        let span = ms(last, scale).saturating_sub(ms(first, scale));
+        every_ms = budget_every_ms(span, file_size, max_ms).ok_or(NoPatch::Variant(NO_SPAN))?;
+    }
     let every = ticks(every_ms, scale).max(1);
     let dense = if dense_ms == 0 {
         0
@@ -263,24 +232,11 @@ fn no_cues(mkv: &Mkv, cues: &Cues) -> Result<Patch, NoPatch> {
         }
     }
     ranges.extend(crcs);
-    let mut edits = Vec::with_capacity(ranges.len());
-    for range in ranges {
-        let bytes = void(range.len())
-            .ok_or_else(|| corrupt(range.start, "an element too short to void"))?;
-        edits.push(Edit {
-            at: range.start,
-            bytes,
-        });
-    }
-    edits.sort_by_key(|e| e.at);
-    for pair in edits.windows(2) {
-        if let [before, after] = pair
-            && before.range().end > after.at
-        {
-            return Err(corrupt(after.at, "two voided elements overlap"));
-        }
-    }
-    Ok(trim_patch(edits))
+    let edits = void_edits(ranges, "an element too short to void")?;
+    Ok(trim_patch(in_file_order(
+        edits,
+        "two voided elements overlap",
+    )?))
 }
 
 #[cfg(test)]

@@ -12,6 +12,7 @@ use infinidysk_core::mkv::{
 use infinidysk_core::track_filter::{
     CuesVariant, Keep, Mode, NoPatch, Patch, budget_every_ms, work_out, work_out_cues,
 };
+use infinidysk_testkit::mkv::DEFAULT_TIMESTAMP_SCALE;
 use infinidysk_testkit::{GeneratedMkv, MkvSpec, SubtitleSpec};
 
 const SEGMENT: u32 = 0x1853_8067;
@@ -32,8 +33,6 @@ const CUE_RELATIVE_POSITION: u32 = 0xF0;
 const CUE_DURATION: u32 = 0xB2;
 const CUE_BLOCK_NUMBER: u32 = 0x5378;
 const VOID: u8 = 0xEC;
-/// `TimestampScale` of every generated file here: 1 ms.
-const SCALE: u64 = 1_000_000;
 
 /// Entry 10's start models: a fixed cost, then per KB of Cues or per cue position.
 const START_FIXED_MS: f64 = 2800.0;
@@ -54,7 +53,7 @@ fn cues_of(file: &GeneratedMkv, variant: CuesVariant) -> Result<Patch, NoPatch> 
         &read(&file.data).unwrap(),
         &variant,
         file.data.len() as u64,
-        Some(SCALE),
+        Some(DEFAULT_TIMESTAMP_SCALE),
     )
 }
 
@@ -388,7 +387,7 @@ fn the_default_variant_is_the_trim() {
         let mkv = read(&file.data).unwrap();
         let trim = work_out(Ok(mkv.clone()), Mode::Trim);
         assert!(trim.is_ok());
-        for scale in [None, Some(SCALE)] {
+        for scale in [None, Some(DEFAULT_TIMESTAMP_SCALE)] {
             let patch = work_out_cues(&mkv, &TRIM, file.data.len() as u64, scale);
             assert_eq!(patch, trim);
         }
@@ -642,7 +641,12 @@ fn no_cues_voids_the_cues_and_their_seek_entry() {
         ..first
     });
     assert_eq!(
-        work_out_cues(&mkv, &none, file.data.len() as u64, Some(SCALE)),
+        work_out_cues(
+            &mkv,
+            &none,
+            file.data.len() as u64,
+            Some(DEFAULT_TIMESTAMP_SCALE)
+        ),
         Err(NoPatch::Variant("a SeekHead names a second Cues element"))
     );
 }
@@ -749,7 +753,12 @@ fn a_variant_left_with_no_cue_point_is_refused() {
         }
     }
     for keep in [EVERY_10_S, DENSE_START, BUDGET] {
-        let result = work_out_cues(&mkv, &variant(keep, false), size, Some(SCALE));
+        let result = work_out_cues(
+            &mkv,
+            &variant(keep, false),
+            size,
+            Some(DEFAULT_TIMESTAMP_SCALE),
+        );
         assert_eq!(result, nothing, "{keep:?}");
     }
     // Only subtitle cue points: the lean trim has nothing left to serve either.
@@ -760,7 +769,12 @@ fn a_variant_left_with_no_cue_point_is_refused() {
         .unwrap()
         .points
         .retain(|p| p.positions.iter().all(|q| subtitles.contains(&q.track)));
-    let lean = work_out_cues(&mkv, &variant(Keep::All, true), size, Some(SCALE));
+    let lean = work_out_cues(
+        &mkv,
+        &variant(Keep::All, true),
+        size,
+        Some(DEFAULT_TIMESTAMP_SCALE),
+    );
     assert_eq!(lean, nothing);
     assert_eq!(
         NoPatch::Variant("no cue point would be left").to_string(),
@@ -832,7 +846,10 @@ fn time_variants_follow_the_timestamp_scale() {
         .filter(|c| c.0 != TIMESTAMP_SCALE)
         .flat_map(|c| file.data[c.1..c.3].to_vec())
         .collect();
-    assert_eq!(timestamp_scale(&others, info.start), Ok(SCALE));
+    assert_eq!(
+        timestamp_scale(&others, info.start),
+        Ok(DEFAULT_TIMESTAMP_SCALE)
+    );
     let zero = [&[0x2A, 0xD7, 0xB1, 0x81, 0x00][..], &others].concat();
     assert!(matches!(
         timestamp_scale(&zero, info.start),
@@ -850,7 +867,7 @@ fn time_variants_follow_the_timestamp_scale() {
         .unwrap()
         .points
         .iter()
-        .map(|p| p.time * 100_000 / SCALE)
+        .map(|p| p.time * 100_000 / DEFAULT_TIMESTAMP_SCALE)
         .collect();
     assert_eq!(served_ms, [0, 10_000, 20_000, 30_000]);
 }

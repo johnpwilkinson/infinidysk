@@ -30,7 +30,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::ByteRange;
 use crate::mkv::{
-    self, CLUSTER, CUES, CuePoint, Cues, Mkv, Track, TrackKind, element_header, vint,
+    self, CLUSTER, CUE_BLOCK_NUMBER, CUE_DURATION, CUE_RELATIVE_POSITION, CUE_TRACK_POSITIONS,
+    CUES, CuePoint, Cues, Mkv, Track, TrackKind, element_header, vint,
 };
 
 pub use self::cues::{BUDGET_BYTES_PER_POINT, CuesVariant, Keep, budget_every_ms, work_out_cues};
@@ -46,10 +47,6 @@ pub const CLUSTER_PROBE: usize = 12;
 const SIMPLE_BLOCK: u32 = 0xA3;
 const BLOCK_GROUP: u32 = 0xA0;
 const BLOCK: u32 = 0xA1;
-const CUE_TRACK_POSITIONS: u32 = 0xB7;
-const CUE_RELATIVE_POSITION: u32 = 0xF0;
-const CUE_DURATION: u32 = 0xB2;
-const CUE_BLOCK_NUMBER: u32 = 0x5378;
 /// The children a lean `CueTrackPositions` loses, exactly these three; every other child
 /// (`CueTrack`, `CueClusterPosition`, `CueCodecState`, `CueReference`) stays.
 const LEAN_DROPS: [u32; 3] = [CUE_RELATIVE_POSITION, CUE_DURATION, CUE_BLOCK_NUMBER];
@@ -206,24 +203,29 @@ pub fn work_out(read: Result<Mkv, mkv::Error>, mode: Mode) -> Result<Patch, NoPa
 fn trim(mkv: &Mkv) -> Result<Patch, NoPatch> {
     let cues = mkv.cues.as_ref().ok_or(NoPatch::NoCues)?;
     unique_track_numbers(mkv)?;
-    let subtitles = subtitle_numbers(mkv);
+    let subtitles = track_numbers(mkv, TrackKind::Subtitle);
     if !subtitles.iter().any(|&track| mkv.cue_count(track) > 0) {
         return Err(NoPatch::NoSubtitleCues);
     }
-    let edit = trim_cues(cues, &subtitles)?.ok_or(NoPatch::NoSubtitleCues)?;
-    Ok(Patch {
-        mode: Mode::Trim,
-        hidden: Vec::new(),
-        edits: vec![edit],
-        blocks: Vec::new(),
-    })
+    let edit = trim_cues(cues, &cues.points, &subtitles, false)?.ok_or(NoPatch::NoSubtitleCues)?;
+    Ok(trim_patch(vec![edit]))
 }
 
-/// Track numbers of the subtitle tracks, in track order.
-fn subtitle_numbers(mkv: &Mkv) -> Vec<u64> {
+/// A [`Mode::Trim`] patch of `edits`.
+fn trim_patch(edits: Vec<Edit>) -> Patch {
+    Patch {
+        mode: Mode::Trim,
+        hidden: Vec::new(),
+        edits,
+        blocks: Vec::new(),
+    }
+}
+
+/// Track numbers of the tracks of `kind`, in track order.
+fn track_numbers(mkv: &Mkv, kind: TrackKind) -> Vec<u64> {
     mkv.tracks
         .iter()
-        .filter(|t| t.kind == TrackKind::Subtitle)
+        .filter(|t| t.kind == kind)
         .map(|t| t.number)
         .collect()
 }
@@ -269,32 +271,51 @@ fn hide(mkv: &Mkv) -> Result<Patch, NoPatch> {
     blocks.sort_by_key(|b| (b.cluster_at, b.relative, b.track));
 
     let hidden_numbers: Vec<u64> = hidden.iter().map(|t| t.number).collect();
-    let mut edits = Vec::new();
-    for track in &hidden {
-        let bytes = void(track.entry.len())
-            .ok_or_else(|| corrupt(track.entry.start, "a TrackEntry too short to void"))?;
-        edits.push(Edit {
-            at: track.entry.start,
-            bytes,
-        });
-    }
+    let mut edits = void_edits(
+        hidden.iter().map(|t| t.entry),
+        "a TrackEntry too short to void",
+    )?;
     if let Some(edit) = rewrite_cues(cues, &hidden_numbers)? {
         edits.push(edit);
     }
-    edits.sort_by_key(|e| e.at);
-    for pair in edits.windows(2) {
-        if let [before, after] = pair
-            && before.range().end > after.at
-        {
-            return Err(corrupt(after.at, "a hidden TrackEntry overlaps the Cues"));
-        }
-    }
+    let edits = in_file_order(edits, "a hidden TrackEntry overlaps the Cues")?;
     Ok(Patch {
         mode: Mode::Hide,
         hidden: hidden_numbers,
         edits,
         blocks,
     })
+}
+
+/// One Void edit over each of `ranges`, in their order; `too_short` names a range under the
+/// 2 bytes a Void needs.
+fn void_edits(
+    ranges: impl IntoIterator<Item = ByteRange>,
+    too_short: &'static str,
+) -> Result<Vec<Edit>, NoPatch> {
+    ranges
+        .into_iter()
+        .map(|range| {
+            let bytes = void(range.len()).ok_or_else(|| corrupt(range.start, too_short))?;
+            Ok(Edit {
+                at: range.start,
+                bytes,
+            })
+        })
+        .collect()
+}
+
+/// `edits` sorted by offset; `overlap` names the refusal when two of them overlap.
+fn in_file_order(mut edits: Vec<Edit>, overlap: &'static str) -> Result<Vec<Edit>, NoPatch> {
+    edits.sort_by_key(|e| e.at);
+    for pair in edits.windows(2) {
+        if let [before, after] = pair
+            && before.range().end > after.at
+        {
+            return Err(corrupt(after.at, overlap));
+        }
+    }
+    Ok(edits)
 }
 
 /// The subtitle tracks to hide, in track order.
@@ -370,12 +391,14 @@ fn rewrite_cues(cues: &Cues, hidden: &[u64]) -> Result<Option<Edit>, NoPatch> {
     cues_edit(cues, &layout, &kept)
 }
 
-/// The Cues element without the cue positions of `subtitles` (track numbers), laid out as
-/// [`rewrite_cues`] lays it out. Each `CuePoint` that names a subtitle track loses its
-/// subtitle `CueTrackPositions`; one left with none is removed. A rewritten point is its
-/// ID, a size field of its old size field's length holding its new body length, then its
-/// other children in order, each byte for byte. A point that names no subtitle track keeps
-/// its bytes. `None` when nothing is removed.
+/// The Cues element holding only `points` (some of `cues.points`, in order), each without
+/// the cue positions of `subtitles` (track numbers), laid out as [`rewrite_cues`] lays it
+/// out. Each `CuePoint` that names a subtitle track loses its subtitle
+/// `CueTrackPositions`; one left with none is removed. A rewritten point is its ID, a size
+/// field of its old size field's length holding its new body length, then its other
+/// children in order, each byte for byte, or with `lean` each `CueTrackPositions` without
+/// its [`LEAN_DROPS`]. Without `lean`, a point that names no subtitle track keeps its
+/// bytes. `None` when nothing is removed.
 ///
 /// The `CuesGap` refusal stays though no file the reader accepts reaches it: the gap is
 /// the old body length minus the new one, every removed part is a whole element of at
@@ -384,18 +407,24 @@ fn rewrite_cues(cues: &Cues, hidden: &[u64]) -> Result<Option<Edit>, NoPatch> {
 /// the one other way to a gap of 1, makes the reader refuse the file.
 // ponytail: the same two copies of the Cues as `rewrite_cues`, plus each rewritten point
 // once more until the edit is assembled; the upgrade path is the same.
-fn trim_cues(cues: &Cues, subtitles: &[u64]) -> Result<Option<Edit>, NoPatch> {
+fn trim_cues<'a>(
+    cues: &Cues,
+    points: impl IntoIterator<Item = &'a CuePoint>,
+    subtitles: &[u64],
+    lean: bool,
+) -> Result<Option<Edit>, NoPatch> {
     let layout = CuesLayout::of(cues)?;
     let mut kept: Vec<Cow<'_, [u8]>> = Vec::new();
-    for point in &cues.points {
+    for point in points {
         let bytes = layout.point_bytes(cues, point)?;
-        if point
-            .positions
-            .iter()
-            .all(|p| !subtitles.contains(&p.track))
+        if !lean
+            && point
+                .positions
+                .iter()
+                .all(|p| !subtitles.contains(&p.track))
         {
             kept.push(Cow::Borrowed(bytes));
-        } else if let Some(rewritten) = trim_point(bytes, point, subtitles, false)
+        } else if let Some(rewritten) = trim_point(bytes, point, subtitles, lean)
             .map_err(|reason| corrupt(point.range.start, reason))?
         {
             kept.push(Cow::Owned(rewritten));
@@ -416,90 +445,77 @@ fn trim_point(
     lean: bool,
 ) -> Result<Option<Vec<u8>>, &'static str> {
     const BAD: &str = "a CuePoint unlike the one the reader read";
-    let (_, header_len, size) = element_header(bytes).map_err(|_| BAD)?;
-    let id_len = bytes.first().ok_or(BAD)?.leading_zeros() as usize + 1;
-    let size_len = header_len.checked_sub(id_len).ok_or(BAD)?;
-    let body = bytes.get(header_len..).ok_or(BAD)?;
-    if size.and_then(|size| usize::try_from(size).ok()) != Some(body.len()) {
-        return Err(BAD);
-    }
-
     let mut positions = point.positions.iter();
-    // The old header first; its size field is overwritten once the new body is known.
-    let mut out = Vec::with_capacity(bytes.len());
-    out.extend_from_slice(bytes.get(..header_len).ok_or(BAD)?);
     let mut kept_any = false;
-    let mut pos = 0;
-    while pos < body.len() {
-        let rest = body.get(pos..).ok_or(BAD)?;
-        let (id, child_header, child_size) = element_header(rest).map_err(|_| BAD)?;
-        let end = child_size
-            .and_then(|size| usize::try_from(size).ok())
-            .and_then(|size| child_header.checked_add(size))
-            .ok_or(BAD)?;
-        let child = rest.get(..end).ok_or(BAD)?;
-        pos = pos.checked_add(end).ok_or(BAD)?;
-        if id == CUE_TRACK_POSITIONS {
-            let position = positions.next().ok_or(BAD)?;
-            if subtitles.contains(&position.track) {
-                continue;
-            }
-            kept_any = true;
-            if lean {
-                out.extend(without_children(child, &LEAN_DROPS)?);
-                continue;
-            }
+    let out = rewrite_children(bytes, BAD, |id, child| {
+        if id != CUE_TRACK_POSITIONS {
+            return Ok(Some(Cow::Borrowed(child)));
         }
-        out.extend_from_slice(child);
-    }
+        let position = positions.next().ok_or(BAD)?;
+        if subtitles.contains(&position.track) {
+            return Ok(None);
+        }
+        kept_any = true;
+        Ok(Some(if lean {
+            Cow::Owned(without_children(child, &LEAN_DROPS)?)
+        } else {
+            Cow::Borrowed(child)
+        }))
+    })?;
     if positions.next().is_some() {
         return Err(BAD);
     }
-    if !kept_any {
-        return Ok(None);
-    }
-    // No longer than the old body, so it fits the old size field.
-    let body_len = out.len().checked_sub(header_len).ok_or(BAD)?;
-    let size = size_field(body_len as u64, size_len).ok_or(BAD)?;
-    out.get_mut(id_len..header_len)
-        .ok_or(BAD)?
-        .copy_from_slice(&size);
-    Ok(Some(out))
+    Ok(kept_any.then_some(out))
 }
 
-/// The master element in `bytes` without its children whose IDs are in `drop`: its ID, a
-/// size field of its old size field's length holding the new body length, then its other
-/// children in order, each byte for byte.
+/// The master element in `bytes` without its children whose IDs are in `drop`, each other
+/// child byte for byte (see [`rewrite_children`]).
 fn without_children(bytes: &[u8], drop: &[u32]) -> Result<Vec<u8>, &'static str> {
-    const BAD: &str = "a CueTrackPositions that cannot be read";
-    let (_, header_len, size) = element_header(bytes).map_err(|_| BAD)?;
-    let id_len = bytes.first().ok_or(BAD)?.leading_zeros() as usize + 1;
-    let size_len = header_len.checked_sub(id_len).ok_or(BAD)?;
-    let body = bytes.get(header_len..).ok_or(BAD)?;
+    rewrite_children(
+        bytes,
+        "a CueTrackPositions that cannot be read",
+        |id, child| Ok((!drop.contains(&id)).then_some(Cow::Borrowed(child))),
+    )
+}
+
+/// The master element in `bytes` with each child, in order, replaced by what `child` makes
+/// of its ID and its whole bytes (`None` leaves it out): the old ID, a size field of the old
+/// size field's length holding the new body length, then the new children. `bad` is the
+/// refusal for bytes that are not one master element of known size. The new body must be no
+/// longer than the old one, so it fits the old size field.
+fn rewrite_children<'a>(
+    bytes: &'a [u8],
+    bad: &'static str,
+    mut child: impl FnMut(u32, &'a [u8]) -> Result<Option<Cow<'a, [u8]>>, &'static str>,
+) -> Result<Vec<u8>, &'static str> {
+    let (_, header_len, size) = element_header(bytes).map_err(|_| bad)?;
+    let id_len = bytes.first().ok_or(bad)?.leading_zeros() as usize + 1;
+    let size_len = header_len.checked_sub(id_len).ok_or(bad)?;
+    let body = bytes.get(header_len..).ok_or(bad)?;
     if size.and_then(|size| usize::try_from(size).ok()) != Some(body.len()) {
-        return Err(BAD);
+        return Err(bad);
     }
+    // The old header first; its size field is overwritten once the new body is known.
     let mut out = Vec::with_capacity(bytes.len());
-    out.extend_from_slice(bytes.get(..header_len).ok_or(BAD)?);
+    out.extend_from_slice(bytes.get(..header_len).ok_or(bad)?);
     let mut pos = 0;
     while pos < body.len() {
-        let rest = body.get(pos..).ok_or(BAD)?;
-        let (id, child_header, child_size) = element_header(rest).map_err(|_| BAD)?;
+        let rest = body.get(pos..).ok_or(bad)?;
+        let (id, child_header, child_size) = element_header(rest).map_err(|_| bad)?;
         let end = child_size
             .and_then(|size| usize::try_from(size).ok())
             .and_then(|size| child_header.checked_add(size))
-            .ok_or(BAD)?;
-        let child = rest.get(..end).ok_or(BAD)?;
-        pos = pos.checked_add(end).ok_or(BAD)?;
-        if !drop.contains(&id) {
-            out.extend_from_slice(child);
+            .ok_or(bad)?;
+        let whole = rest.get(..end).ok_or(bad)?;
+        pos = pos.checked_add(end).ok_or(bad)?;
+        if let Some(new) = child(id, whole)? {
+            out.extend_from_slice(&new);
         }
     }
-    // No longer than the old body, so it fits the old size field.
-    let body_len = out.len().checked_sub(header_len).ok_or(BAD)?;
-    let size = size_field(body_len as u64, size_len).ok_or(BAD)?;
+    let body_len = out.len().checked_sub(header_len).ok_or(bad)?;
+    let size = size_field(body_len as u64, size_len).ok_or(bad)?;
     out.get_mut(id_len..header_len)
-        .ok_or(BAD)?
+        .ok_or(bad)?
         .copy_from_slice(&size);
     Ok(out)
 }
@@ -723,6 +739,11 @@ mod tests {
     use super::*;
     use crate::mkv::CuePosition;
 
+    /// [`trim_cues`] over every point, as the trim calls it.
+    fn trim_all(cues: &Cues, subtitles: &[u64]) -> Result<Option<Edit>, NoPatch> {
+        trim_cues(cues, &cues.points, subtitles, false)
+    }
+
     #[test]
     fn void_takes_the_smallest_size_field() {
         assert_eq!(void(0), None);
@@ -854,17 +875,17 @@ mod tests {
     #[test]
     fn trim_a_one_byte_gap_is_refused() {
         // No file reaches this (see `trim_cues`): only the stray byte is left out.
-        assert_eq!(trim_cues(&cues(&[1, 3], 1), &[4]), Err(NoPatch::CuesGap));
+        assert_eq!(trim_all(&cues(&[1, 3], 1), &[4]), Err(NoPatch::CuesGap));
     }
 
     #[test]
     fn trim_with_no_subtitle_position_is_no_edit() {
-        assert_eq!(trim_cues(&cues(&[1, 3], 0), &[4]), Ok(None));
+        assert_eq!(trim_all(&cues(&[1, 3], 0), &[4]), Ok(None));
     }
 
     #[test]
     fn trim_removes_a_point_left_with_no_position() {
-        let edit = trim_cues(&cues(&[1, 3, 1], 0), &[3]).unwrap().unwrap();
+        let edit = trim_all(&cues(&[1, 3, 1], 0), &[3]).unwrap().unwrap();
         assert_eq!(edit.at, 100);
         let mut expected = vec![0x1C, 0x53, 0xBB, 0x6B, 0x94];
         expected.extend(point_bytes(1));
@@ -912,7 +933,7 @@ mod tests {
                 },
             ],
         };
-        let edit = trim_cues(&cues, &[3]).unwrap().unwrap();
+        let edit = trim_all(&cues, &[3]).unwrap().unwrap();
         let mut expected = vec![0x1C, 0x53, 0xBB, 0x6B, 0x9A];
         expected.extend(alone);
         expected.extend([
@@ -963,7 +984,7 @@ mod tests {
         let positions = &mut cues.points[0].positions;
         positions.push(positions[0].clone());
         assert!(matches!(
-            trim_cues(&cues, &[1]),
+            trim_all(&cues, &[1]),
             Err(NoPatch::Unreadable(mkv::Error::Corrupt { offset: 105, .. }))
         ));
     }

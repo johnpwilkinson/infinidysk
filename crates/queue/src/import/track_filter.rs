@@ -157,24 +157,18 @@ async fn timestamp_scale(job: &Job, file: &Volume, mkv: &Mkv) -> Option<u64> {
         unread(&"the Info element is over 1 MB");
         return None;
     }
-    let data = if info.is_empty() {
-        Vec::new()
-    } else {
-        match file.read(job, info.start, info.len()).await {
-            Ok(mut data) if data.len() as u64 >= info.len() => {
-                data.truncate(usize::try_from(info.len()).unwrap_or(usize::MAX));
-                data
-            }
-            Ok(data) => {
-                unread(&format!("read {} of {} Info bytes", data.len(), info.len()));
-                return None;
-            }
-            Err(error) => {
-                unread(&error);
-                return None;
-            }
+    // At most the bytes asked for: the read is cut at the end of the file.
+    let data = match file.read(job, info.start, info.len()).await {
+        Ok(data) => data,
+        Err(error) => {
+            unread(&error);
+            return None;
         }
     };
+    if (data.len() as u64) < info.len() {
+        unread(&format!("read {} of {} Info bytes", data.len(), info.len()));
+        return None;
+    }
     mkv::timestamp_scale(&data, info.start)
         .inspect_err(|error| unread(error))
         .ok()

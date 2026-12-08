@@ -21,6 +21,7 @@ use infinidysk_core::{ItemId, media};
 use infinidysk_db::{Db, Item, JobStatus};
 use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
 use infinidysk_queue::{Queue, Submission};
+use infinidysk_testkit::mkv::DEFAULT_TIMESTAMP_SCALE;
 use infinidysk_testkit::{Article, LoopbackServer, MkvSpec, post};
 
 /// Small articles, so the head, the Cues and the Tags of a generated file lie in different
@@ -609,9 +610,6 @@ async fn with_the_flag_off_nothing_is_worked_out_or_logged_whatever_hiding_says(
     }
 }
 
-/// Matroska's default `TimestampScale`, which the generator writes.
-const SCALE: u64 = 1_000_000;
-
 /// The track-filter WARN line of a Cues variant that cannot apply.
 const VARIANT_WARNING: &str = "track filter: the Cues variant cannot apply; the trim is served";
 
@@ -639,7 +637,7 @@ async fn a_cues_variant_is_stored_as_a_trim_patch_and_logged() {
         &read,
         &every,
         mkv.data.len() as u64,
-        Some(SCALE),
+        Some(DEFAULT_TIMESTAMP_SCALE),
     ));
     let trim = Outcome::from(work_out(Ok(read), Mode::Trim));
     assert!(
@@ -673,7 +671,13 @@ async fn a_budget_over_no_time_falls_back_to_the_trim_with_one_warning() {
         lean: false,
     };
     let read = read_whole(&mkv.data).unwrap();
-    let no = work_out_cues(&read, &budget, mkv.data.len() as u64, Some(SCALE)).unwrap_err();
+    let no = work_out_cues(
+        &read,
+        &budget,
+        mkv.data.len() as u64,
+        Some(DEFAULT_TIMESTAMP_SCALE),
+    )
+    .unwrap_err();
     assert_eq!(no, NoPatch::Variant("the Cues span no time"));
     let trim = Outcome::from(work_out(Ok(read), Mode::Trim));
     assert!(matches!(&trim, Outcome::Patch(_)), "{trim:?}");
@@ -767,7 +771,12 @@ async fn a_variant_that_changes_nothing_stores_the_trim_s_outcome_quietly() {
     };
     let read = read_whole(&mkv.data).unwrap();
     assert_eq!(
-        work_out_cues(&read, &every, mkv.data.len() as u64, Some(SCALE)),
+        work_out_cues(
+            &read,
+            &every,
+            mkv.data.len() as u64,
+            Some(DEFAULT_TIMESTAMP_SCALE)
+        ),
         Err(NoPatch::CuesUnchanged)
     );
     let expected = Outcome::from(work_out(Ok(read), Mode::Trim));
@@ -808,7 +817,7 @@ async fn a_budget_is_worked_out_on_the_file_s_size() {
         &read,
         &budget,
         mkv.data.len() as u64,
-        Some(SCALE),
+        Some(DEFAULT_TIMESTAMP_SCALE),
     ));
     assert!(
         matches!(&expected, Outcome::Patch(p) if p.mode == Mode::Trim),
@@ -849,7 +858,12 @@ async fn with_hiding_on_the_cues_variant_is_never_used() {
             "{expected:?}"
         );
         // The variant would have served other Cues.
-        let variant = work_out_cues(&read, &every, mkv.data.len() as u64, Some(SCALE));
+        let variant = work_out_cues(
+            &read,
+            &every,
+            mkv.data.len() as u64,
+            Some(DEFAULT_TIMESTAMP_SCALE),
+        );
         assert_ne!(Outcome::from(variant), expected);
 
         let path = temp_db();

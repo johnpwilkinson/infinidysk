@@ -1044,6 +1044,7 @@ async fn subtitles(db: &Db) {
             &[dir.clone(), plain.clone(), video.clone()],
             &[(srt.blob, b"srt!")],
             &[],
+            &[],
             &[(video.id, srt)],
             &[],
         )

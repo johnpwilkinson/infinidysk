@@ -330,18 +330,20 @@ impl Db {
         track_filters: &[(ItemId, BlobId)],
         handoffs: &[Handoff],
     ) -> Result<bool, Error> {
-        self.finish_job_with_subtitles(history, items, blobs, checks, &[], handoffs)
+        self.finish_job_with_subtitles(history, items, blobs, checks, track_filters, &[], handoffs)
             .await
     }
 
     /// [`Db::finish_job`], also linking each of `subtitles` to its item in the same
     /// transaction. Their blobs come in `blobs`.
+    #[allow(clippy::too_many_arguments)] // One transaction; the arguments name what it links.
     pub async fn finish_job_with_subtitles(
         &self,
         history: &HistoryEntry,
         items: &[Item],
         blobs: &[(BlobId, &[u8])],
         checks: &[(ItemId, FirstCheck)],
+        track_filters: &[(ItemId, BlobId)],
         subtitles: &[(ItemId, Subtitle)],
         handoffs: &[Handoff],
     ) -> Result<bool, Error> {
